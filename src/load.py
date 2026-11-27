@@ -17,7 +17,7 @@ class Loader:
     Responsável por persistir os dados da PNADC: o dado bruto no MongoDB
     (camada bronze) e o DataFrame tratado no NeonDB (ou em SQLite/JSON local).
     """
-    
+
     def __init__(self):
         self.mongo_uri = require("MONGODB_URI", MONGODB_URI)
         self.client = MongoClient(self.mongo_uri, server_api=ServerApi("1"))
@@ -30,7 +30,6 @@ class Loader:
         """Encerra a conexão com o MongoDB."""
         self.client.close()
 
-
     def load_json(self, path: str, data: Any) -> None:
         """
         Salva os dados em um arquivo JSON local, criando as pastas
@@ -41,16 +40,11 @@ class Loader:
             data: dados a serem gravados (qualquer estrutura serializável)
         """
         file_path = Path(path)
-        
-        file_path.parent.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-        
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+
         with file_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
-            
-            
+
     def load_mongo(
         self, data: list[dict], db_name: str, collection_name: str
     ) -> datetime:

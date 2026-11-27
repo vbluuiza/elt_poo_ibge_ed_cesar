@@ -70,3 +70,10 @@ webserver_config.py
 airflow.cfg
 airflow.db
 logs/
+slide10.pdf
+
+# Spark / pytest
+spark-warehouse/
+metastore_db/
+derby.log
+.pytest_cache/

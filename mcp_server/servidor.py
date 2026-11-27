@@ -6,24 +6,26 @@ Rodar: `uv run python mcp_server/servidor.py` (transporte stdio) ou
 `uv run fastmcp dev inspector mcp_server/servidor.py` (MCP Inspector).
 """
 
-import os
+import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
 from fastmcp import FastMCP
 
 from assistente import AssistenteGPT
 from banco import BancoComLimite
 
-# 1) Lê as variáveis do .env da raiz do projeto (o mesmo do ETL), mesmo que o
-#    app de IA inicie o servidor a partir de outra pasta
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+# 1) Garante que `src` seja importável mesmo que o app de IA inicie o servidor
+#    a partir de outra pasta, e lê a configuração de `src/config.py` — o mesmo
+#    módulo que o ETL usa, que carrega o .env da raiz uma única vez
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.config import GPT, MODELO, NEON_URI  # noqa: E402
 
 # 2) Cria os objetos que fazem o trabalho de verdade.
 #    Exercício 3: BancoComLimite no lugar de BancoNeon, o resto continua igual.
-banco = BancoComLimite(os.getenv("NEON_URI"))
+banco = BancoComLimite(NEON_URI)
 #    Exercício 2: modelo lido do .env (MODELO), com gpt-6-luna como padrão
-gpt = AssistenteGPT(os.getenv("GPT"), os.getenv("MODELO", "gpt-6-luna"))
+gpt = AssistenteGPT(GPT, MODELO)
 
 # 3) Cria o servidor MCP
 mcp = FastMCP("Servidor Neon + GPT")

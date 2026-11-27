@@ -1,0 +1,2 @@
+# Java runtime exigido pelo PySpark dentro do container do Airflow
+openjdk-21-jre-headless

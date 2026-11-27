@@ -2,3 +2,5 @@
 pymongo
 python-dotenv
 psycopg2-binary
+# PySpark: engine padrão da transformação (precisa de Java, ver packages.txt)
+pyspark

@@ -3,7 +3,8 @@ DAG do pipeline ETL da PNAD Contínua (IBGE).
 
 Orquestra no Airflow as mesmas etapas do `main.py`, cada uma como uma task:
 extrai da API do IBGE, grava o dado bruto no MongoDB Atlas, recupera do
-Atlas, transforma em DataFrame, grava no NeonDB e valida a carga.
+Atlas, transforma em DataFrame (Spark ou pandas), grava no NeonDB e valida
+a carga.
 """
 
 from datetime import datetime, timedelta
@@ -64,16 +65,23 @@ def ibge_pnadc_etl():
 
     @task
     def transformar(data: list[dict]) -> dict:
-        """Transforma os documentos brutos em DataFrame, serializado em JSON para o XCom."""
-        from src.transform import Transformer
+        """
+        Transforma os documentos brutos em DataFrame, com o engine configurado
+        em `TRANSFORM_ENGINE` (Spark por padrão), e serializa em JSON para o XCom.
+        """
+        from src.config import get_transformer
 
-        transformer = Transformer()
-        df = transformer.transform_pnadc(data)
-        return {
-            "df_json": df.to_json(orient="records", date_format="iso"),
-            "registros_bronze": transformer.contar_registros_brutos(data),
-            "data_extracao": df["data_extracao"].iloc[0].isoformat(),
-        }
+        transformer = get_transformer()
+        try:
+            df = transformer.transform_pnadc(data)
+            return {
+                "df_json": df.to_json(orient="records", date_format="iso"),
+                "registros_bronze": transformer.contar_registros_brutos(data),
+                "data_extracao": df["data_extracao"].iloc[0].isoformat(),
+            }
+        finally:
+            if hasattr(transformer, "stop"):
+                transformer.stop()
 
     @task
     def carregar_neon(transformado: dict) -> dict:

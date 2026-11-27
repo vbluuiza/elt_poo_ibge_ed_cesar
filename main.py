@@ -4,16 +4,23 @@ Pipeline ETL da PNAD Contínua (IBGE).
 Extrai da API de agregados do IBGE as séries históricas dos indicadores
 configurados em `src/config.py` (por sexo, para Brasil, Grandes Regiões e
 UFs), acrescenta o resultado bruto ao MongoDB Atlas (camada bronze, marcado
-com `data_extracao`), transforma a carga mais recente em um DataFrame e
-grava o resultado com upsert em uma tabela do NeonDB (camada prata).
+com `data_extracao`), transforma a carga mais recente em um DataFrame
+(com Spark ou pandas, conforme `TRANSFORM_ENGINE`) e grava o resultado com
+upsert em uma tabela do NeonDB (camada prata).
 """
 
 import logging
 
-from src.config import MONGO_COLLECTION, MONGO_DB, PNADC_NIVEIS, PNADC_VARIAVEIS
+from src.config import (
+    MONGO_COLLECTION,
+    MONGO_DB,
+    PNADC_NIVEIS,
+    PNADC_VARIAVEIS,
+    TRANSFORM_ENGINE,
+    get_transformer,
+)
 from src.extract import Extract
 from src.load import Loader
-from src.transform import Transformer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,7 +33,7 @@ logger = logging.getLogger(__name__)
 def main() -> None:
     """Executa o pipeline ETL completo: extração, carga bruta, transformação e carga final."""
     extract = Extract()
-    transformer = Transformer()
+    transformer = get_transformer()
     loader = Loader()
 
     try:
@@ -39,7 +46,7 @@ def main() -> None:
         logger.info("Etapa 3/5: recuperando a carga mais recente do MongoDB Atlas")
         data = extract.extract_collection_from_mongo(MONGO_DB, MONGO_COLLECTION)
 
-        logger.info("Etapa 4/5: transformando os dados")
+        logger.info("Etapa 4/5: transformando os dados (engine: %s)", TRANSFORM_ENGINE)
         df = transformer.transform_pnadc(data)
 
         logger.info("Etapa 5/5: salvando no NeonDB")
@@ -63,6 +70,9 @@ def main() -> None:
     finally:
         extract.close()
         loader.close()
+        # só o SparkTransformer tem sessão para encerrar
+        if hasattr(transformer, "stop"):
+            transformer.stop()
 
 
 if __name__ == "__main__":

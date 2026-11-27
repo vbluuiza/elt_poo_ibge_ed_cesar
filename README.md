@@ -7,6 +7,8 @@ Projeto desenvolvido para a disciplina de **Engenharia de Dados e Big Data** do 
 
 Pipeline ETL que consome a [API de agregados do IBGE (SIDRA)](https://servicodados.ibge.gov.br/api/docs/agregados?versao=3), com dados da **PNAD Contínua** (agregado 4093), e alimenta um produto de dados: o **Observatório do mercado de trabalho**, um dashboard em Streamlit.
 
+O caminho do dado é **API → MongoDB Atlas (bronze) → transformação em Spark → NeonDB (prata) → produto**, orquestrado pelo Airflow. O detalhamento completo do projeto, atividade por atividade da disciplina, está em [`docs/DETALHAMENTO.md`](docs/DETALHAMENTO.md) (e em [PDF](docs/DETALHAMENTO.pdf)).
+
 O pipeline extrai **5 indicadores** (taxa de desocupação, pessoas desocupadas, taxa de informalidade, taxa de participação e nível da ocupação), **por sexo** (Total, Homens e Mulheres), para **Brasil, as 5 Grandes Regiões e as 27 UFs**, de 2012-T1 a 2026-T2. São 28.710 registros. O dashboard abre em Pernambuco, mas permite consultar qualquer localidade.
 
 ## Arquitetura
@@ -15,18 +17,19 @@ O fluxo usa um banco NoSQL (MongoDB Atlas) e um banco relacional em nuvem (NeonD
 
 ```
 API do IBGE ──► MongoDB Atlas ──► Transformação ──► NeonDB ──────► Dashboard
-(SIDRA, 4093)   (bronze: JSON      (pandas, lê só     (prata: tabela   (Streamlit,
-                 bruto de cada      a carga mais       pnadc, upsert    lê só do
-                 carga, com         recente)           por chave        banco)
+(SIDRA, 4093)   (bronze: JSON      (Spark ou pandas,  (prata: tabela   (Streamlit,
+                 bruto de cada      lê só a carga      pnadc, upsert    lê só do
+                 carga, com         mais recente)      por chave        banco)
                  data_extracao)                        primária)
       └──────────── orquestrado pela DAG ibge_pnadc_etl no Airflow (@monthly) ────────────┘
 ```
 
 | Etapa | Classe | Arquivo | Responsabilidade |
 |---|---|---|---|
-| Config | — | `src/config.py` | Lê o `.env` **uma única vez** e expõe `MONGODB_URI`, `NEON_URI`, os nomes de banco, coleção e tabela e o que o pipeline extrai (`PNADC_VARIAVEIS`, `PNADC_NIVEIS`). Todos os outros arquivos importam daqui (nenhum usa `os.getenv`). |
+| Config | — | `src/config.py` | Lê o `.env` **uma única vez** e expõe `MONGODB_URI`, `NEON_URI`, `GPT`, `MODELO`, `TRANSFORM_ENGINE`, os nomes de banco, coleção e tabela e o que o pipeline extrai (`PNADC_VARIAVEIS`, `PNADC_NIVEIS`). Todos os outros arquivos importam daqui (nenhum usa `os.getenv`). `get_transformer()` devolve o transformador do engine configurado. |
 | Extract | `Extract` | `src/extract.py` | `pnadc` busca os dados na API (`requests.get` + `raise_for_status()`) para uma lista de variáveis e níveis territoriais (N1 = Brasil, N2 = Grandes Regiões, N3 = UFs), validando-os contra dicionários de classe (`VARIAVEIS_PNADC`, `NIVEIS_TERRITORIAIS`, `UFS`). `extract_collection_from_mongo` recupera do Atlas só a **carga mais recente** (maior `data_extracao`). |
-| Transform | `Transformer` | `src/transform.py` | Converte o JSON bruto em um `DataFrame` pandas com uma linha por indicador × sexo × localidade × trimestre, percorrendo todas as séries, convertendo os símbolos de dado ausente do IBGE em nulo e adicionando nível territorial e Grande Região de cada UF. |
+| Transform (padrão) | `SparkTransformer` | `src/transform_spark.py` | Mesma transformação em **Apache Spark** (PySpark): herda de `Transformer` e sobrescreve `transform_pnadc`, percorrendo as listas e os mapas aninhados do JSON com `explode`. Devolve um `DataFrame` pandas, para o Load não mudar. |
+| Transform (alternativa) | `Transformer` | `src/transform.py` | Converte o JSON bruto em um `DataFrame` pandas com uma linha por indicador × sexo × localidade × trimestre, percorrendo todas as séries, convertendo os símbolos de dado ausente do IBGE em nulo e adicionando nível territorial e Grande Região de cada UF. |
 | Load | `Loader` | `src/load.py` | `load_mongo` acrescenta o dado bruto ao Atlas com `data_extracao`; `load_neon` faz **upsert** do DataFrame no NeonDB; `count_neon` conta os registros de uma carga; `load_sqlite` grava em um SQLite local (usado na primeira entrega e mantido na classe, mas desativado no `main.py`). |
 | Produto | — | `dashboard/app.py` | Dashboard Streamlit que lê a tabela `pnadc` do NeonDB (e o resumo das cargas do Atlas) com as conexões do `config.py`. |
 
@@ -47,6 +50,10 @@ Requisitos: Python 3.12+ e [uv](https://docs.astral.sh/uv/).
    ```env
    MONGODB_URI=mongodb+srv://<usuario>:<senha>@<cluster>.mongodb.net/
    NEON_URI=postgresql://<usuario>:<senha>@<host>.neon.tech/<banco>?sslmode=require
+   TRANSFORM_ENGINE=spark   # opcional: "spark" (padrão) ou "pandas"
+   SPARK_UI=false           # opcional: "true" abre a UI do Spark em localhost:4040
+   GPT=sk-...               # opcional: só para o servidor MCP (aula 10)
+   MODELO=gpt-6-luna        # opcional: modelo usado pelo servidor MCP
    ```
 
    - No MongoDB Atlas, libere o seu IP em **Security → Network Access**.
@@ -56,6 +63,19 @@ Requisitos: Python 3.12+ e [uv](https://docs.astral.sh/uv/).
 
    ```bash
    uv run main.py
+   ```
+
+   A transformação roda em **Spark** por padrão, o que exige um **Java 17+** instalado
+   (`java -version`). Para rodar sem Java, use o engine pandas:
+
+   ```bash
+   TRANSFORM_ENGINE=pandas uv run main.py
+   ```
+
+4. (Opcional) Rode os testes, que conferem se os dois engines produzem o mesmo resultado:
+
+   ```bash
+   uv run pytest tests/test_transform_engines.py -v
    ```
 
 ## Resultado
@@ -109,11 +129,34 @@ sqlite3 data/ibge.db "SELECT * FROM pnadc LIMIT 5;"
 | **Camada prata** (dado tratado no Neon) | Tabela `pnadc` no NeonDB, com esquema fixo, tipos, chave primária e nulos no lugar dos símbolos do IBGE. |
 | **Carga idempotente** | Bronze: cada carga tem sua `data_extracao` e a transformação lê só a última, então reprocessar não mistura cargas. Prata: `load_neon` faz *upsert* (`INSERT ... ON CONFLICT (chave) DO UPDATE`) a partir de uma tabela de staging, numa única transação. Rodar o pipeline duas vezes seguidas deixa a tabela com os mesmos 28.710 registros. |
 | **Validação da carga** | O Transform confere linhas do DataFrame × pares (série, período) da bronze; o `main.py` e a task `validar_neon` conferem a bronze × as linhas da carga no NeonDB. Se a contagem não bate, o pipeline falha. |
+| **Transformação com Spark** | `SparkTransformer` (PySpark) é o engine padrão da etapa de transformação, com `explode` das listas e dos mapas aninhados do JSON; `Transformer` (pandas) continua disponível por `TRANSFORM_ENGINE=pandas`, e um teste garante que os dois dão o mesmo resultado. |
 | **Orquestração e agendamento** | DAG `ibge_pnadc_etl` no **Airflow** (Astro CLI), mensal, com *retries* por task. O Airflow cumpre o papel do Prefect sugerido no enunciado (combinado com o professor). |
 | **Credenciais centralizadas, fora do código** | `.env` (fora do Git) lido uma única vez por `src/config.py`. |
 | **Produto lendo do banco, não da API** | O dashboard só consulta o NeonDB (e o Atlas, para mostrar as cargas). |
 
-O projeto **não usa Spark**: o volume (cerca de 29 mil linhas por carga) cabe com folga em memória, e o pandas resolve a transformação sem a complexidade de subir um cluster.
+## Transformação com Spark
+
+A etapa de transformação tem **dois engines**, escolhidos pela variável `TRANSFORM_ENGINE` do `.env` (`spark`, o padrão, ou `pandas`):
+
+| Engine | Classe | Arquivo |
+|---|---|---|
+| Spark (padrão) | `SparkTransformer` | `src/transform_spark.py` |
+| pandas | `Transformer` | `src/transform.py` |
+
+`SparkTransformer` **herda** de `Transformer` e reaproveita dele o que não depende do motor de cálculo: os símbolos de dado ausente do SIDRA (`VALORES_AUSENTES`, `VALOR_ZERO_ABSOLUTO`), o mapa de Grandes Regiões (`REGIOES`) e `contar_registros_brutos`. Só `transform_pnadc` é sobrescrito, e o contrato público é o mesmo (recebe o JSON bruto, devolve um `DataFrame` pronto para o Load) — por isso `Extract`, `Loader`, o `main.py`, a DAG e o dashboard não mudam ao trocar o engine. Quem decide é `get_transformer()`, em `src/config.py`.
+
+Como a transformação em Spark funciona:
+
+- o JSON do IBGE é lido com um **esquema explícito** (`ESQUEMA_IBGE`, um `StructType`), porque `serie` (período → valor) e `categoria` (código → nome) são **mapas de chaves dinâmicas**: a inferência automática os leria como *structs* e perderia períodos e categorias que não aparecem no primeiro documento;
+- a estrutura aninhada é aberta só com `explode` — de `resultados`, das `classificacoes`, dos valores do mapa `categoria`, das `series` e do mapa `serie` —, **sem nenhum índice fixo**. Até o sexo sai de `explode(map_values(categoria))` em vez de pegar o primeiro valor do mapa: se uma classificação vier com mais de uma categoria, as linhas se multiplicam e a validação de contagem acusa, em vez de descartar dado silenciosamente;
+- os símbolos de ausente viram nulo e o `-` vira zero com `when/otherwise` antes do `cast("double")`; a Grande Região sai de um `create_map` aplicado ao primeiro dígito do código IBGE da UF; o `periodo` sai de `make_date(ano, (tri-1)*3+1, 1)`;
+- no fim, `toPandas()` entrega o resultado para `Loader.load_neon`, e a mesma validação de contagem do engine pandas é aplicada.
+
+O teste `tests/test_transform_engines.py` compara os dois engines linha por linha (no dado real salvo em `tests/fixtures/pnadc_bruto.json` e em um caso ampliado, com os 3 sexos, os 3 níveis territoriais, os símbolos de ausente, o zero absoluto e a unidade vazia) e garante que a troca de engine não muda o dado.
+
+**Honestidade sobre o ganho:** neste volume (28.710 linhas por carga), o Spark é mais **lento** que o pandas — cerca de 4,8 s contra 0,07 s, quase tudo gasto em subir a sessão (`local[*]`). O Spark está aqui pelo que ele oferece quando a série cresce (processamento distribuído e execução preguiçosa com plano otimizado), e o pandas segue disponível em um comando para quem roda sem Java. O projeto não depende de cluster: `local[*]` usa os núcleos da própria máquina.
+
+Dentro do container do Airflow, o `packages.txt` instala o `openjdk-21-jre-headless` e o `requirements.txt` instala o `pyspark`, então a task `transformar` roda em Spark igual ao `main.py`. A UI do Spark fica desligada por padrão (`SPARK_UI=false`): o Jetty que a serve não consegue ler os arquivos estáticos quando o caminho do projeto tem espaços ou acentos, e enchia o log de *stack trace* sem afetar o cálculo.
 
 ## Adequações (melhorias do pipeline PNADC da aula)
 
@@ -131,7 +174,7 @@ A consulta à API usa `classificacao=2[all]` (Sexo), então a resposta tem **3 s
 serie = data[0]["resultados"][0]["series"][0]["serie"]
 ```
 
-Os índices fixos `[0]` pegavam só o primeiro resultado (Total) e **descartavam Homens e Mulheres**: a bronze tinha 174 pares (série, período), mas a tabela final só 58. Agora o `transform_pnadc` percorre todos os itens de `data`, `resultados` e `series`, e grava o nome da categoria na coluna `sexo` (e a UF em `uf_id`/`uf`, caso a consulta passe a trazer mais de uma localidade).
+Os índices fixos `[0]` pegavam só o primeiro resultado (Total) e **descartavam Homens e Mulheres**: a bronze tinha 174 pares (série, período), mas a tabela final só 58. Agora o `transform_pnadc` percorre todos os itens de `data`, `resultados` e `series`, e grava o nome da categoria na coluna `sexo` e a localidade em `localidade_id`/`localidade`, `nivel` e `regiao`.
 
 A contagem é conferida em dois pontos:
 
@@ -227,7 +270,7 @@ extrair_api ──► carregar_mongo ──► extrair_mongo ──► transform
 | `extrair_api` | Busca a série na API do IBGE (`Extract.pnadc`). |
 | `carregar_mongo` | Acrescenta o dado bruto ao MongoDB Atlas com `data_extracao` (`Loader.load_mongo`). |
 | `extrair_mongo` | Recupera do Atlas a carga mais recente (`Extract.extract_collection_from_mongo`). |
-| `transformar` | Converte o JSON em `DataFrame` (`Transformer.transform_pnadc`). |
+| `transformar` | Converte o JSON em `DataFrame` com o engine configurado (`get_transformer().transform_pnadc`; Spark por padrão). |
 | `carregar_neon` | Faz upsert do `DataFrame` no NeonDB (`Loader.load_neon`). |
 | `validar_neon` | Confere se o NeonDB tem, com a `data_extracao` desta carga, a mesma quantidade de registros da bronze; falha caso contrário. |
 
@@ -299,3 +342,5 @@ Testado: `listar_tabelas` → `['pnadc', 'teste_neon']`, `contar_linhas("pnadc")
 - [x] Dashboard Streamlit (`dashboard/app.py`) lendo do NeonDB, com filtros, gráficos e indicadores (`st.metric`).
 - [x] Produto de dados (Observatório do mercado de trabalho) com 5 indicadores, 33 localidades e a aba "Caminho do dado" para a apresentação.
 - [x] Carga idempotente no NeonDB (upsert por chave primária), verificada rodando o pipeline duas vezes.
+- [x] Transformação com **Spark** (`SparkTransformer`, PySpark 4.3), como engine padrão do pipeline, com o engine pandas mantido como alternativa e um teste comparando os dois.
+- [x] Detalhamento do projeto em [`docs/DETALHAMENTO.md`](docs/DETALHAMENTO.md) e [`docs/DETALHAMENTO.pdf`](docs/DETALHAMENTO.pdf).

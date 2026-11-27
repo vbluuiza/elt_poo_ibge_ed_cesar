@@ -1,0 +1,158 @@
+"""
+Garante que os dois engines de transformação (pandas e Spark) produzem
+exatamente o mesmo DataFrame a partir do mesmo dado bruto da API do IBGE.
+
+É esse teste que permite trocar `TRANSFORM_ENGINE` entre `spark` e `pandas`
+sem mudar o conteúdo da tabela final no NeonDB.
+
+Rodar: `uv run pytest tests/test_transform_engines.py -v`
+"""
+
+import copy
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+from src.transform import Transformer  # noqa: E402
+from src.transform_spark import SparkTransformer  # noqa: E402
+
+CHAVE = ["variavel_id", "sexo", "nivel", "localidade_id", "periodo"]
+
+
+@pytest.fixture(scope="module")
+def spark_transformer():
+    """Cria um `SparkTransformer` para o módulo e encerra a sessão no fim."""
+    transformer = SparkTransformer(app_name="teste-engines")
+    yield transformer
+    transformer.stop()
+
+
+@pytest.fixture(scope="module")
+def bruto_api() -> list[dict]:
+    """
+    Dado bruto real da API do IBGE (cópia de `data/raw/pnadc.json`), guardado
+    dentro de `tests/` para o teste também rodar no container do Airflow, que
+    só monta `dags/`, `include/`, `plugins/` e `tests/`.
+    """
+    with (Path(__file__).parent / "fixtures" / "pnadc_bruto.json").open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+@pytest.fixture(scope="module")
+def bruto_completo(bruto_api: list[dict]) -> list[dict]:
+    """
+    Versão ampliada do dado bruto, para o teste cobrir também o que o arquivo
+    salvo não tem: as três categorias de sexo, os três níveis territoriais
+    (Brasil, Grande Região e UF), os símbolos de dado ausente do SIDRA
+    (`...`, `..`, `X`, vazio), o zero absoluto (`-`) e o `data_extracao` da
+    camada bronze.
+    """
+    variavel = copy.deepcopy(bruto_api[0])
+    serie_base = variavel["resultados"][0]["series"][0]
+    periodos = sorted(serie_base["serie"])
+    ausentes = {
+        periodos[0]: "...",
+        periodos[1]: "..",
+        periodos[2]: "X",
+        periodos[3]: "",
+        periodos[4]: "-",
+    }
+
+    localidades = [
+        {"id": "1", "nivel": {"id": "N1", "nome": "Brasil"}, "nome": "Brasil"},
+        {"id": "1", "nivel": {"id": "N2", "nome": "Grande Região"}, "nome": "Norte"},
+        {"id": "26", "nivel": {"id": "N3", "nome": "Unidade da Federação"}, "nome": "Pernambuco"},
+        {"id": "43", "nivel": {"id": "N3", "nome": "Unidade da Federação"}, "nome": "Rio Grande do Sul"},
+    ]
+
+    resultados = []
+    for codigo, sexo in {"6794": "Total", "4": "Homens", "5": "Mulheres"}.items():
+        series = []
+        for localidade in localidades:
+            serie = dict(serie_base["serie"])
+            serie.update(ausentes)
+            series.append({"localidade": localidade, "serie": serie})
+        resultados.append(
+            {
+                "classificacoes": [{"id": "2", "nome": "Sexo", "categoria": {codigo: sexo}}],
+                "series": series,
+            }
+        )
+
+    variavel["resultados"] = resultados
+    variavel["data_extracao"] = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
+    # a segunda variável mantém a unidade vazia, como a 12466 da API
+    sem_unidade = copy.deepcopy(variavel)
+    sem_unidade["id"] = "12466"
+    sem_unidade["unidade"] = ""
+    return [variavel, sem_unidade]
+
+
+def normalizar(df: pd.DataFrame) -> pd.DataFrame:
+    """Ordena linhas e colunas para os dois resultados serem comparáveis."""
+    return (
+        df.sort_values(CHAVE)
+        .reset_index(drop=True)
+        .reindex(columns=sorted(df.columns))
+    )
+
+
+@pytest.mark.parametrize("fixture", ["bruto_api", "bruto_completo"])
+def test_engines_produzem_o_mesmo_dataframe(fixture, request, spark_transformer):
+    """pandas e Spark devolvem as mesmas colunas, linhas e valores."""
+    data = request.getfixturevalue(fixture)
+
+    df_pandas = Transformer().transform_pnadc(data)
+    df_spark = spark_transformer.transform_pnadc(data)
+
+    assert list(df_spark.columns) == list(df_pandas.columns)
+    assert len(df_spark) == len(df_pandas)
+    pd.testing.assert_frame_equal(
+        normalizar(df_pandas), normalizar(df_spark), check_dtype=False
+    )
+
+
+def contar_simbolos(data: list[dict], simbolos: set[str]) -> int:
+    """Conta, no dado bruto, quantos valores são um dos símbolos informados."""
+    return sum(
+        1
+        for variavel in data
+        for resultado in variavel["resultados"]
+        for serie in resultado["series"]
+        for valor in serie["serie"].values()
+        if valor.strip() in simbolos
+    )
+
+
+def test_spark_trata_ausentes_e_zero_absoluto(bruto_completo, spark_transformer):
+    """`...`, `..`, `X` e vazio viram nulo; `-` vira zero (como no SIDRA)."""
+    df = spark_transformer.transform_pnadc(bruto_completo)
+
+    ausentes = contar_simbolos(bruto_completo, Transformer.VALORES_AUSENTES)
+    zeros = contar_simbolos(bruto_completo, {Transformer.VALOR_ZERO_ABSOLUTO})
+
+    # cada símbolo de ausente do bruto virou exatamente um nulo na tabela
+    assert df["valor"].isna().sum() == ausentes
+    # o zero absoluto é um zero de verdade, não um nulo
+    assert (df["valor"] == 0).sum() == zeros
+    assert ausentes > 0 and zeros > 0
+    # a chave primária da tabela final não repete
+    assert not df.duplicated(subset=CHAVE).any()
+
+
+def test_spark_preenche_regiao_por_nivel(bruto_completo, spark_transformer):
+    """Brasil fica sem região; a Grande Região é ela mesma; a UF vem do código IBGE."""
+    df = spark_transformer.transform_pnadc(bruto_completo)
+    regiao_de = df.drop_duplicates("localidade").set_index("localidade")["regiao"]
+
+    assert pd.isna(regiao_de["Brasil"])
+    assert regiao_de["Norte"] == "Norte"
+    assert regiao_de["Pernambuco"] == "Nordeste"
+    assert regiao_de["Rio Grande do Sul"] == "Sul"
