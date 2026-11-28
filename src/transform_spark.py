@@ -1,10 +1,13 @@
 """
-Transformação da PNAD Contínua com Apache Spark (PySpark).
+Transformação dos dados do IBGE com Apache Spark (PySpark).
 
 `SparkTransformer` herda de `Transformer` (`src/transform.py`) e reaproveita
 dele as regras de negócio que não dependem do motor de cálculo (símbolos de
-dado ausente do SIDRA, mapa de Grandes Regiões e a contagem de registros
-brutos usada na validação), sobrescrevendo apenas `transform_pnadc`.
+dado ausente do SIDRA, mapa de Grandes Regiões, colunas de cada frequência e
+a contagem de registros brutos usada na validação), sobrescrevendo apenas o
+método interno `_transformar`. Como os atalhos públicos (`transform_pnadc`,
+`transform_rendimento`, `transform_ipca` e `transformar`) chamam esse método,
+as três fontes do projeto passam a rodar em Spark sem nenhum código a mais.
 
 O contrato público é o mesmo do `Transformer`: recebe o JSON bruto da API do
 IBGE (o mesmo que está na camada bronze do MongoDB) e devolve um DataFrame
@@ -108,24 +111,6 @@ class SparkTransformer(Transformer):
         ]
     )
 
-    # Ordem das colunas do DataFrame final (a mesma que o `Transformer`
-    # entrega, para os dois engines serem intercambiáveis).
-    COLUNAS = [
-        "periodo",
-        "variavel_id",
-        "variavel",
-        "unidade",
-        "sexo",
-        "nivel",
-        "localidade_id",
-        "localidade",
-        "regiao",
-        "valor",
-        "data_extracao",
-        "ano",
-        "tri",
-    ]
-
     def __init__(
         self,
         app_name: str = "ibge-pnadc-transform",
@@ -223,49 +208,79 @@ class SparkTransformer(Transformer):
             .otherwise(F.lit(None).cast(StringType()))
         )
 
-    def transform_pnadc(self, data: list[dict]) -> pd.DataFrame:
+    def _longo(self, bruto: SparkDataFrame, com_classificacao: bool) -> SparkDataFrame:
         """
-        Converte o resultado bruto da API do IBGE (agregado 4093) em um
-        DataFrame com uma linha por variável, categoria (sexo), localidade
-        (Brasil, Grande Região ou UF) e período, pronto para carga no NeonDB.
+        Achata o JSON aninhado do IBGE em formato longo, só com `explode`.
 
-        Toda a travessia da estrutura aninhada é feita com `explode` — de
-        `resultados`, das `classificacoes`, dos valores do mapa `categoria`,
-        das `series` e do mapa `serie` —, sem nenhum índice fixo, para que
-        nenhuma categoria da classificação (Total, Homens, Mulheres), nenhuma
-        localidade e nenhum trimestre seja descartado. No fim, a quantidade de
-        linhas é conferida contra `contar_registros_brutos`.
+        Explode `resultados`, as `classificacoes`, os valores do mapa
+        `categoria`, as `series` e o mapa `serie` — sem nenhum índice fixo,
+        para que nenhuma categoria da classificação (Total, Homens,
+        Mulheres), nenhuma localidade e nenhum período seja descartado.
+
+        Atributos:
+            bruto: DataFrame Spark do dado bruto (saída de `_ler_bruto`)
+            com_classificacao: se o agregado tem classificação a explodir
+                (a PNADC tem Sexo; o IPCA não tem nenhuma)
+        """
+        base = bruto.select(
+            F.col("id").cast("int").alias("variavel_id"),
+            "variavel",
+            # a API devolve unidade vazia em algumas variáveis (ex.: 12466)
+            F.when(F.length(F.trim(F.col("unidade"))) == 0, F.lit(None))
+            .otherwise(F.col("unidade"))
+            .alias("unidade"),
+            "data_extracao",
+            F.explode("resultados").alias("resultado"),
+        )
+
+        if com_classificacao:
+            base = base.select(
+                "*", F.explode("resultado.classificacoes").alias("classificacao")
+            # explode (e não o primeiro valor do mapa): se uma classificação
+            # trouxer mais de uma categoria, as linhas se multiplicam e a
+            # validação de contagem no fim acusa, em vez de descartar dado
+            ).select(
+                "*", F.explode(F.map_values("classificacao.categoria")).alias("sexo")
+            )
+
+        return base.select(
+            "*", F.explode("resultado.series").alias("serie_obj")
+        ).select(
+            "*", F.explode("serie_obj.serie").alias("periodo_bruto", "valor_bruto")
+        )
+
+    def _transformar(self, data: list[dict], frequencia: str) -> pd.DataFrame:
+        """
+        Versão em Spark de `Transformer._transformar`: mesma entrada (o JSON
+        bruto da API, como está na camada bronze), mesmas colunas e mesma
+        validação de contagem, mas com DataFrames distribuídos em lugar de
+        laços em Python.
+
+        Por sobrescrever só este método, os atalhos herdados do
+        `Transformer` (`transform_pnadc`, `transform_rendimento`,
+        `transform_ipca` e `transformar`) já passam a rodar em Spark.
 
         Atributos:
             data: lista de dicionários no formato retornado pela API do
                 IBGE (o mesmo salvo por `Loader.load_mongo`)
+            frequencia: "trimestral" (período AAAATT) ou "mensal" (AAAAMM)
         """
-        bruto = self._ler_bruto(data)
+        colunas = self.colunas_de(frequencia)
+        trimestral = frequencia == "trimestral"
 
-        longo = (
-            bruto.select(
-                F.col("id").cast("int").alias("variavel_id"),
-                "variavel",
-                # a API devolve unidade vazia em algumas variáveis (ex.: 12466)
-                F.when(F.length(F.trim(F.col("unidade"))) == 0, F.lit(None))
-                .otherwise(F.col("unidade"))
-                .alias("unidade"),
-                "data_extracao",
-                F.explode("resultados").alias("resultado"),
-            )
-            .select("*", F.explode("resultado.classificacoes").alias("classificacao"))
-            # explode (e não o primeiro valor do mapa): se uma classificação
-            # trouxer mais de uma categoria, as linhas se multiplicam e a
-            # validação de contagem no fim acusa, em vez de descartar dado
-            .select("*", F.explode(F.map_values("classificacao.categoria")).alias("sexo"))
-            .select("*", F.explode("resultado.series").alias("serie_obj"))
-            .select("*", F.explode("serie_obj.serie").alias("periodo_bruto", "valor_bruto"))
+        # sem classificação não há coluna `sexo` a explodir (caso do IPCA)
+        longo = self._longo(self._ler_bruto(data), com_classificacao="sexo" in colunas)
+
+        # AAAATT -> primeiro mês do trimestre; AAAAMM -> o próprio mês
+        unidade_periodo = "tri" if trimestral else "mes"
+        mes = (
+            (F.col("tri") - 1) * 3 + 1 if trimestral else F.col("mes")
         )
 
         final = (
             longo.withColumn("ano", F.col("periodo_bruto").substr(1, 4).cast("int"))
-            .withColumn("tri", F.col("periodo_bruto").substr(5, 2).cast("int"))
-            .withColumn("periodo", F.make_date(F.col("ano"), (F.col("tri") - 1) * 3 + 1, F.lit(1)))
+            .withColumn(unidade_periodo, F.col("periodo_bruto").substr(5, 2).cast("int"))
+            .withColumn("periodo", F.make_date(F.col("ano"), mes, F.lit(1)))
             .withColumn("nivel", F.col("serie_obj.localidade.nivel.nome"))
             .withColumn("localidade_id", F.col("serie_obj.localidade.id").cast("int"))
             .withColumn("localidade", F.col("serie_obj.localidade.nome"))
@@ -278,7 +293,7 @@ class SparkTransformer(Transformer):
                 ),
             )
             .withColumn("valor", self._coluna_valor(F.col("valor_bruto")))
-            .select(*self.COLUNAS)
+            .select(*colunas)
         )
 
         df = final.toPandas()

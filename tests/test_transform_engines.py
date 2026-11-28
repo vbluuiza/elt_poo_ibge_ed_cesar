@@ -1,9 +1,11 @@
 """
 Garante que os dois engines de transformação (pandas e Spark) produzem
-exatamente o mesmo DataFrame a partir do mesmo dado bruto da API do IBGE.
+exatamente o mesmo DataFrame a partir do mesmo dado bruto da API do IBGE, nas
+duas frequências do projeto: a trimestral da PNAD Contínua (com classificação
+de sexo) e a mensal do IPCA (sem classificação nenhuma).
 
 É esse teste que permite trocar `TRANSFORM_ENGINE` entre `spark` e `pandas`
-sem mudar o conteúdo da tabela final no NeonDB.
+sem mudar o conteúdo das tabelas no NeonDB.
 
 Rodar: `uv run pytest tests/test_transform_engines.py -v`
 """
@@ -20,6 +22,7 @@ import pytest
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
+from src.config import FONTES  # noqa: E402
 from src.transform import Transformer  # noqa: E402
 from src.transform_spark import SparkTransformer  # noqa: E402
 
@@ -156,3 +159,70 @@ def test_spark_preenche_regiao_por_nivel(bruto_completo, spark_transformer):
     assert regiao_de["Norte"] == "Norte"
     assert regiao_de["Pernambuco"] == "Nordeste"
     assert regiao_de["Rio Grande do Sul"] == "Sul"
+
+
+# --------------------------------------------------------------- fonte mensal
+@pytest.fixture(scope="module")
+def bruto_ipca() -> list[dict]:
+    """
+    Dado bruto real do IPCA (agregado 1737, variáveis 2266 e 2265), a fonte
+    mensal do projeto: período no formato AAAAMM e `classificacoes` vazia.
+    """
+    with (Path(__file__).parent / "fixtures" / "ipca_bruto.json").open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_engines_produzem_o_mesmo_dataframe_no_ipca(bruto_ipca, spark_transformer):
+    """pandas e Spark também concordam na série mensal, que não tem classificação."""
+    df_pandas = Transformer().transform_ipca(bruto_ipca)
+    df_spark = spark_transformer.transform_ipca(bruto_ipca)
+
+    chave = ["variavel_id", "nivel", "localidade_id", "periodo"]
+    ordenar = lambda d: (  # noqa: E731
+        d.sort_values(chave).reset_index(drop=True).reindex(columns=sorted(d.columns))
+    )
+
+    assert list(df_spark.columns) == list(df_pandas.columns)
+    pd.testing.assert_frame_equal(
+        ordenar(df_pandas), ordenar(df_spark), check_dtype=False
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "spark"])
+def test_ipca_sai_no_esquema_mensal(engine, bruto_ipca, spark_transformer):
+    """
+    A tabela do IPCA tem `mes` em lugar de `tri`, não tem `sexo` (o agregado
+    não tem classificação) e o período é o primeiro dia do mês.
+    """
+    transformer = spark_transformer if engine == "spark" else Transformer()
+    df = transformer.transform_ipca(bruto_ipca)
+
+    assert list(df.columns) == Transformer.COLUNAS_MENSAL
+    assert "sexo" not in df.columns
+    # uma linha por variável e mês, sem perder nenhum período
+    assert len(df) == transformer.contar_registros_brutos(bruto_ipca)
+    assert (df["periodo"].dt.day == 1).all()
+    assert (df["periodo"].dt.month == df["mes"]).all()
+    assert not df.duplicated(subset=["variavel_id", "localidade_id", "periodo"]).any()
+
+
+@pytest.mark.parametrize("engine", ["pandas", "spark"])
+def test_transformar_escolhe_o_esquema_pela_fonte(
+    engine, bruto_ipca, bruto_completo, spark_transformer
+):
+    """
+    `transformar` usa o registro `FONTES` para decidir o esquema: trimestral
+    com sexo para a PNAD Contínua, mensal sem sexo para o IPCA.
+    """
+    transformer = spark_transformer if engine == "spark" else Transformer()
+
+    mensal = transformer.transformar(FONTES["ipca"], bruto_ipca)
+    assert list(mensal.columns) == Transformer.COLUNAS_MENSAL
+
+    # o rendimento (agregado 5436) sai no mesmo esquema da PNADC — é isso que
+    # permite cruzar renda com desocupação na camada ouro
+    trimestral = transformer.transformar(FONTES["rendimento"], bruto_completo)
+    assert list(trimestral.columns) == Transformer.COLUNAS_TRIMESTRAL
+    pd.testing.assert_frame_equal(
+        trimestral, transformer.transform_pnadc(bruto_completo), check_dtype=False
+    )

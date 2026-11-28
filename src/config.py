@@ -4,9 +4,16 @@ Configuração central do projeto.
 Lê o arquivo `.env` uma única vez, no primeiro import deste módulo, e expõe
 as variáveis de ambiente como constantes. Os demais arquivos importam daqui
 em vez de chamar `os.getenv` por conta própria.
+
+Aqui também fica o registro das fontes do pipeline (`FONTES`): cada fonte
+descreve um agregado do IBGE, as variáveis que o pipeline extrai dele, a
+coleção da camada bronze, a tabela da camada prata e a frequência da série.
+`main.py`, a DAG do Airflow, o Extract e o Transformer leem esse registro,
+então acrescentar uma fonte nova é mexer em um lugar só.
 """
 
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -30,11 +37,46 @@ TRANSFORM_ENGINE = os.getenv("TRANSFORM_ENGINE", "spark").strip().lower()
 SPARK_UI = os.getenv("SPARK_UI", "false").strip().lower() in {"1", "true", "sim"}
 
 MONGO_DB = "IBGE"
-MONGO_COLLECTION = "PNADC"
-NEON_TABLE = "pnadc"
 
-# O que o pipeline extrai do agregado 4093 (PNAD Contínua), usado por
-# `main.py` e pela DAG do Airflow.
+
+@dataclass(frozen=True)
+class Fonte:
+    """
+    Uma fonte de dados do pipeline: um agregado do IBGE e para onde ele vai.
+
+    Atributos:
+        nome: identificador curto, usado nos logs e nos ids das tasks do Airflow
+        descricao: o que a fonte mede, para as mensagens de log e a documentação
+        agregado: código do agregado (tabela) na API do IBGE
+        variaveis: códigos das variáveis extraídas do agregado
+        colecao: coleção do MongoDB Atlas que guarda o bruto (camada bronze)
+        tabela: tabela do NeonDB que recebe o tratado (camada prata)
+        frequencia: "trimestral" (período AAAATT) ou "mensal" (período AAAAMM)
+        niveis: níveis territoriais pedidos à API (ex.: ["N1", "N2", "N3"])
+        classificacao: filtro de classificação da API, ou None se o agregado
+            não tiver classificação (caso do IPCA)
+        periodo_inicio: início da série, no formato AAAAMM
+    """
+
+    nome: str
+    descricao: str
+    agregado: int
+    variaveis: list[int]
+    colecao: str
+    tabela: str
+    frequencia: str
+    niveis: list[str] = field(default_factory=lambda: ["N1", "N2", "N3"])
+    classificacao: str | None = "2[all]"
+    periodo_inicio: str = "201201"
+
+    @property
+    def localidades(self) -> str:
+        """Filtro de localidades no formato que a API do IBGE espera."""
+        return "|".join(f"{nivel}[all]" for nivel in self.niveis)
+
+
+# Fonte 1: a série de desemprego e ocupação, do agregado 4093 (PNAD Contínua
+# trimestral). Era a única fonte do projeto até a revisão de novembro.
 PNADC_VARIAVEIS = [
     4099,   # Taxa de desocupação (%)
     4092,   # Pessoas desocupadas (mil pessoas)
@@ -44,6 +86,69 @@ PNADC_VARIAVEIS = [
 ]
 # N1 = Brasil, N2 = Grandes Regiões, N3 = Unidades da Federação
 PNADC_NIVEIS = ["N1", "N2", "N3"]
+
+# Fonte 2: rendimento médio mensal real, do agregado 5436 (PNAD Contínua
+# trimestral). Mesma periodicidade, mesmas localidades e a mesma
+# classificação de sexo da fonte 1, o que permite cruzar as duas.
+RENDIMENTO_VARIAVEIS = [
+    5933,  # Rendimento médio real, habitual, em todos os trabalhos (R$)
+    5932,  # Rendimento médio real, habitual, no trabalho principal (R$)
+]
+# Variável usada como "a" renda nas análises derivadas (camada ouro)
+RENDIMENTO_VARIAVEL_PRINCIPAL = 5933
+
+# Fonte 3: IPCA, do agregado 1737. Outra pesquisa, com outra periodicidade
+# (mensal) e sem classificação — é ela que permite falar de preços.
+IPCA_VARIAVEIS = [
+    2266,  # Número-índice (base: dezembro de 1993 = 100)
+    63,    # Variação mensal (%)
+    2265,  # Variação acumulada em 12 meses (%)
+]
+IPCA_VARIAVEL_INDICE = 2266
+IPCA_VARIAVEL_12_MESES = 2265
+
+FONTES: dict[str, Fonte] = {
+    "pnadc": Fonte(
+        nome="pnadc",
+        descricao="PNAD Contínua: desocupação, ocupação e informalidade",
+        agregado=4093,
+        variaveis=PNADC_VARIAVEIS,
+        colecao="PNADC",
+        tabela="pnadc",
+        frequencia="trimestral",
+        niveis=PNADC_NIVEIS,
+    ),
+    "rendimento": Fonte(
+        nome="rendimento",
+        descricao="PNAD Contínua: rendimento médio mensal real, por sexo",
+        agregado=5436,
+        variaveis=RENDIMENTO_VARIAVEIS,
+        colecao="RENDIMENTO",
+        tabela="rendimento",
+        frequencia="trimestral",
+        niveis=PNADC_NIVEIS,
+    ),
+    "ipca": Fonte(
+        nome="ipca",
+        descricao="IPCA: número-índice e variação de preços ao consumidor",
+        agregado=1737,
+        variaveis=IPCA_VARIAVEIS,
+        colecao="IPCA",
+        tabela="ipca",
+        frequencia="mensal",
+        niveis=["N1"],
+        classificacao=None,
+    ),
+}
+
+# Nomes antigos, mantidos porque o dashboard e o restante do projeto já os
+# usavam quando a PNADC era a única fonte.
+MONGO_COLLECTION = FONTES["pnadc"].colecao
+NEON_TABLE = FONTES["pnadc"].tabela
+
+# Tabelas da camada ouro, derivadas por SQL das três tabelas da prata
+NEON_TABELA_PODER_COMPRA = "poder_de_compra"
+NEON_TABELA_GAP_GENERO = "gap_genero"
 
 
 def require(nome: str, valor: str | None) -> str:
@@ -59,13 +164,26 @@ def require(nome: str, valor: str | None) -> str:
     return valor
 
 
+def get_fonte(nome: str) -> Fonte:
+    """
+    Devolve a fonte registrada em `FONTES`.
+
+    Atributos:
+        nome: chave da fonte (ex.: "pnadc", "rendimento", "ipca")
+    """
+    if nome not in FONTES:
+        raise ValueError(f"Fonte desconhecida: '{nome}' (use uma de {list(FONTES)})")
+    return FONTES[nome]
+
+
 def get_transformer():
     """
     Devolve o transformador do engine configurado em `TRANSFORM_ENGINE`:
     `SparkTransformer` (padrão) ou `Transformer` (pandas). Os dois têm o
-    mesmo método `transform_pnadc(data) -> DataFrame`, então quem chama não
-    muda. O import é feito aqui dentro para quem usa pandas não pagar o
-    custo de carregar o PySpark.
+    mesmo contrato público (`transformar`, `transform_pnadc`,
+    `transform_rendimento`, `transform_ipca`), então quem chama não muda. O
+    import é feito aqui dentro para quem usa pandas não pagar o custo de
+    carregar o PySpark.
     """
     if TRANSFORM_ENGINE == "spark":
         from src.transform_spark import SparkTransformer

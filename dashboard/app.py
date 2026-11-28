@@ -1,10 +1,12 @@
 """
-Observatório do mercado de trabalho (PNAD Contínua / IBGE).
+Observatório do mercado de trabalho e dos preços (IBGE).
 
-Produto de dados do pipeline ETL: lê do NeonDB (camada prata) a tabela
-final do pipeline e, na aba "Caminho do dado", consulta também o MongoDB
-Atlas (camada bronze). Nada é lido direto da API do IBGE. As conexões vêm
-de `src/config.py`. Execute a partir da raiz do projeto:
+Produto de dados do pipeline ETL: lê do NeonDB a tabela da PNAD Contínua
+(camada prata) e as duas tabelas derivadas da camada ouro — `poder_de_compra`
+(renda, inflação e desocupação no mesmo registro) e `gap_genero` —; na aba
+"Caminho do dado", consulta também o MongoDB Atlas (camada bronze). Nada é
+lido direto da API do IBGE. As conexões vêm de `src/config.py`. Execute a
+partir da raiz do projeto:
 
     python -m streamlit run dashboard/app.py
 """
@@ -22,9 +24,11 @@ from sqlalchemy import create_engine
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import (  # noqa: E402
-    MONGO_COLLECTION,
+    FONTES,
     MONGO_DB,
     MONGODB_URI,
+    NEON_TABELA_GAP_GENERO,
+    NEON_TABELA_PODER_COMPRA,
     NEON_TABLE,
     NEON_URI,
     require,
@@ -64,26 +68,53 @@ def carregar_dados() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=600)
+def carregar_ouro(tabela: str) -> pd.DataFrame:
+    """
+    Lê uma tabela da camada ouro. Devolve um DataFrame vazio se a tabela
+    ainda não existir — o pipeline pode ter rodado só até a prata.
+
+    Atributos:
+        tabela: nome da tabela no NeonDB (`poder_de_compra` ou `gap_genero`)
+    """
+    try:
+        df = pd.read_sql_table(tabela, get_engine())
+    except Exception:  # noqa: BLE001
+        return pd.DataFrame()
+    df["periodo"] = pd.to_datetime(df["periodo"])
+    df["trimestre"] = df["ano"].astype(str) + "-T" + df["tri"].astype(str)
+    return df.sort_values("periodo")
+
+
+@st.cache_data(ttl=600)
 def resumo_bronze() -> dict:
-    """Resume as cargas guardadas no MongoDB Atlas (camada bronze)."""
+    """
+    Resume as cargas guardadas no MongoDB Atlas (camada bronze), somando as
+    três coleções do pipeline: uma por fonte.
+    """
     from pymongo import MongoClient
 
     client = MongoClient(require("MONGODB_URI", MONGODB_URI), serverSelectionTimeoutMS=8000)
     try:
-        colecao = client[MONGO_DB][MONGO_COLLECTION]
-        cargas = list(
-            colecao.aggregate(
-                [
-                    {"$match": {"data_extracao": {"$exists": True}}},
-                    {"$group": {"_id": "$data_extracao", "documentos": {"$sum": 1}}},
-                    {"$sort": {"_id": -1}},
-                ]
-            )
-        )
-        return {
-            "documentos": colecao.count_documents({}),
-            "cargas": [{"data_extracao": c["_id"], "documentos": c["documentos"]} for c in cargas],
-        }
+        documentos = 0
+        por_carga: list[dict] = []
+        for fonte in FONTES.values():
+            colecao = client[MONGO_DB][fonte.colecao]
+            documentos += colecao.count_documents({})
+            por_carga += [
+                {
+                    "colecao": fonte.colecao,
+                    "data_extracao": c["_id"],
+                    "documentos": c["documentos"],
+                }
+                for c in colecao.aggregate(
+                    [
+                        {"$match": {"data_extracao": {"$exists": True}}},
+                        {"$group": {"_id": "$data_extracao", "documentos": {"$sum": 1}}},
+                    ]
+                )
+            ]
+        por_carga.sort(key=lambda c: c["data_extracao"], reverse=True)
+        return {"documentos": documentos, "cargas": por_carga}
     finally:
         client.close()
 
@@ -112,6 +143,20 @@ def fmt(valor: float | None, unidade: str) -> str:
     return f"{valor:,.0f} mil".replace(",", ".")
 
 
+def fmt_reais(valor: float | None, sinal: bool = False) -> str:
+    """
+    Formata um valor em reais no padrão brasileiro.
+
+    Atributos:
+        valor: valor em reais
+        sinal: inclui o sinal + nos positivos (para variações)
+    """
+    if valor is None or pd.isna(valor):
+        return "—"
+    texto = f"{valor:{'+' if sinal else ''},.0f}".replace(",", ".")
+    return f"R$ {texto}"
+
+
 def fmt_delta(valor: float, unidade: str) -> str:
     """Formata uma variação: pontos percentuais para taxas, mil pessoas para contagens."""
     if unidade == "%":
@@ -137,7 +182,9 @@ def sombrear_lacunas(fig: go.Figure, serie: pd.DataFrame) -> None:
 
 
 # -------------------------------------------------------------------- app
-st.set_page_config(page_title="Mercado de trabalho · PNADC", page_icon="📊", layout="wide")
+st.set_page_config(
+    page_title="Mercado de trabalho e preços · IBGE", page_icon="📊", layout="wide"
+)
 
 try:
     df = carregar_dados()
@@ -161,7 +208,8 @@ with st.sidebar:
     ano_min, ano_max = int(df["ano"].min()), int(df["ano"].max())
     anos = st.slider("Período (anos)", ano_min, ano_max, (ano_min, ano_max))
     st.caption(
-        "Fonte: IBGE, PNAD Contínua (agregado 4093). Dados lidos do NeonDB, "
+        "Fontes: IBGE — PNAD Contínua, desocupação e ocupação (agregado 4093), "
+        "rendimento médio real (5436) e IPCA (1737). Dados lidos do NeonDB, "
         "carregados pelo pipeline ETL."
     )
 
@@ -200,8 +248,22 @@ for col, (vid, (nome, maior_e_pior)) in zip(cols, INDICADORES.items()):
         help="Variação em relação ao trimestre anterior.",
     )
 
-aba_evolucao, aba_ranking, aba_sexo, aba_caminho = st.tabs(
-    ["📈 Evolução", "🏆 Ranking das UFs", "⚖️ Homens × Mulheres", "🛠️ Caminho do dado"]
+(
+    aba_evolucao,
+    aba_ranking,
+    aba_sexo,
+    aba_renda,
+    aba_precos,
+    aba_caminho,
+) = st.tabs(
+    [
+        "📈 Evolução",
+        "🏆 Ranking das UFs",
+        "⚖️ Homens × Mulheres",
+        "💰 Renda e gap de gênero",
+        "🛒 Inflação e poder de compra",
+        "🛠️ Caminho do dado",
+    ]
 )
 
 # --------------------------------------------------------------- evolução
@@ -348,17 +410,205 @@ with aba_sexo:
     sombrear_lacunas(fig_s, por_sexo[por_sexo["sexo"] == "Homens"])
     st.plotly_chart(fig_s, width="stretch")
 
+# --------------------------------------------------- renda e gap de gênero
+ouro = carregar_ouro(NEON_TABELA_PODER_COMPRA)
+gap = carregar_ouro(NEON_TABELA_GAP_GENERO)
+AVISO_OURO = (
+    "A camada ouro ainda não foi gerada. Rode o pipeline (`python main.py`) ou a "
+    "task `construir_ouro` da DAG para criar as tabelas `poder_de_compra` e `gap_genero`."
+)
+
+with aba_renda:
+    if ouro.empty or gap.empty:
+        st.info(AVISO_OURO)
+    else:
+        renda_local = ouro[(ouro["localidade"] == local) & ouro["ano"].between(*anos)]
+        gap_local = (
+            gap[(gap["localidade"] == local) & gap["ano"].between(*anos)]
+            .dropna(subset=["gap_reais"])
+        )
+
+        if not gap_local.empty:
+            ultimo_gap = gap_local.iloc[-1]
+            primeiro_gap = gap_local.iloc[0]
+            c1, c2, c3 = st.columns(3)
+            c1.metric(
+                f"Renda média dos homens ({ultimo_gap['trimestre']})",
+                fmt_reais(ultimo_gap["renda_homens"]),
+            )
+            c2.metric(
+                f"Renda média das mulheres ({ultimo_gap['trimestre']})",
+                fmt_reais(ultimo_gap["renda_mulheres"]),
+                delta=fmt_reais(-ultimo_gap["gap_reais"], sinal=True) + " vs. homens",
+                delta_color="off",
+            )
+            c3.metric(
+                "Gap de gênero",
+                f"{ultimo_gap['gap_percentual']:.1f}%".replace(".", ","),
+                delta=f"{ultimo_gap['gap_percentual'] - primeiro_gap['gap_percentual']:+.1f} p.p."
+                .replace(".", ",")
+                + f" desde {primeiro_gap['trimestre']}",
+                delta_color="inverse",
+                help="Quanto a renda média das mulheres é menor que a dos homens, "
+                "em percentual da renda deles.",
+            )
+
+        por_sexo = renda_local[renda_local["sexo"].isin(ORDEM_SEXO)]
+        fig_renda = px.line(
+            por_sexo, x="periodo", y="renda_real", color="sexo", markers=True,
+            category_orders={"sexo": ORDEM_SEXO}, color_discrete_map=CORES_SEXO,
+            custom_data=["trimestre"],
+            labels={"periodo": "", "renda_real": "Rendimento médio real (R$)", "sexo": ""},
+        )
+        fig_renda.update_traces(
+            connectgaps=False,
+            hovertemplate="%{customdata[0]}: R$ %{y:,.0f}<extra>%{fullData.name}</extra>",
+        )
+        fig_renda.update_layout(hovermode="x unified", legend_title_text="", margin=dict(t=10, b=10))
+        st.plotly_chart(fig_renda, width="stretch")
+        st.caption(
+            "Rendimento médio mensal real, habitualmente recebido em todos os trabalhos "
+            "(agregado 5436, variável 5933), a preços do último trimestre da série."
+        )
+
+        ufs_gap = gap[
+            (gap["nivel"] == "Unidade da Federação") & gap["ano"].between(*anos)
+        ].dropna(subset=["gap_percentual"])
+        if not ufs_gap.empty:
+            tri_gap = ufs_gap.sort_values("periodo").iloc[-1]["trimestre"]
+            ranking_gap = ufs_gap[ufs_gap["trimestre"] == tri_gap].sort_values("gap_percentual")
+            st.markdown(f"**Gap de gênero nas UFs · {tri_gap}**")
+            cor = ranking_gap["localidade"].map(
+                lambda n: COR_DESTAQUE if n == local else COR_NEUTRA
+            )
+            fig_gap = go.Figure(
+                go.Bar(
+                    x=ranking_gap["gap_percentual"], y=ranking_gap["localidade"],
+                    orientation="h", marker_color=cor,
+                    text=[f"{v:.1f}%".replace(".", ",") for v in ranking_gap["gap_percentual"]],
+                    textposition="outside",
+                    hovertemplate="%{y}: %{x:.1f}%<extra></extra>",
+                )
+            )
+            fig_gap.update_layout(
+                height=720, margin=dict(t=30, b=10),
+                xaxis_title="Quanto a renda das mulheres é menor que a dos homens (%)",
+                yaxis_title="",
+            )
+            st.plotly_chart(fig_gap, width="stretch")
+            st.caption(
+                "Valores negativos significam o contrário: naquela UF, a renda média "
+                "das mulheres ficou acima da dos homens no trimestre."
+            )
+
+# -------------------------------------------------- inflação e poder de compra
+with aba_precos:
+    if ouro.empty:
+        st.info(AVISO_OURO)
+    else:
+        serie_ouro = ouro[
+            (ouro["localidade"] == local)
+            & (ouro["sexo"] == sexo)
+            & ouro["ano"].between(*anos)
+        ].dropna(subset=["renda_real"])
+
+        if not serie_ouro.empty:
+            ult = serie_ouro.iloc[-1]
+            pri = serie_ouro.iloc[0]
+            ganho_real = ult["renda_real"] / pri["renda_real"] - 1
+            inflacao = (
+                ult["ipca_indice"] / pri["ipca_indice"] - 1
+                if pd.notna(ult["ipca_indice"]) and pd.notna(pri["ipca_indice"])
+                else None
+            )
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric(
+                f"Renda a preços de hoje ({ult['trimestre']})",
+                fmt_reais(ult["renda_real"]),
+                help="Série real do IBGE, a preços do último trimestre divulgado.",
+            )
+            c2.metric(
+                f"Renda a preços da época ({pri['trimestre']})",
+                fmt_reais(pri["renda_corrente"]),
+                help="O que a pessoa recebia em reais correntes daquele trimestre: a "
+                "série real multiplicada pela razão entre o IPCA do trimestre e o do "
+                "trimestre-base. É o cruzamento das duas pesquisas.",
+            )
+            c3.metric(
+                f"Ganho real desde {pri['trimestre']}",
+                f"{ganho_real * 100:+.1f}%".replace(".", ","),
+                help="Variação da renda já descontada a inflação (as duas pontas "
+                "estão a preços do mesmo trimestre).",
+            )
+            if inflacao is not None:
+                c4.metric(
+                    "IPCA acumulado no mesmo período",
+                    f"{inflacao * 100:+.1f}%".replace(".", ","),
+                )
+
+        fig_pc = go.Figure()
+        for coluna, nome, cor in (
+            ("renda_real", "A preços de hoje (série real do IBGE)", COR_BRASIL),
+            ("renda_corrente", "A preços da época (reconstruído com o IPCA)", COR_DESTAQUE),
+        ):
+            fig_pc.add_trace(
+                go.Scatter(
+                    x=serie_ouro["periodo"], y=serie_ouro[coluna], name=nome,
+                    mode="lines+markers", line=dict(color=cor),
+                    hovertemplate="R$ %{y:,.0f}<extra>" + nome + "</extra>",
+                )
+            )
+        fig_pc.update_layout(
+            hovermode="x unified", margin=dict(t=10, b=10),
+            yaxis_title="Rendimento médio mensal (R$)",
+            legend=dict(orientation="h", y=-0.15),
+        )
+        st.plotly_chart(fig_pc, width="stretch")
+        st.caption(
+            "A distância entre as duas linhas é a inflação acumulada: a linha de baixo "
+            "mostra o salário em reais daquele trimestre, a de cima o mesmo salário "
+            "medido em reais de hoje. As duas se encontram no trimestre-base."
+        )
+
+        phillips = ouro[
+            (ouro["localidade"] == local)
+            & (ouro["sexo"] == "Total")
+            & ouro["ano"].between(*anos)
+        ].dropna(subset=["taxa_desocupacao", "ipca_12m"])
+        if not phillips.empty:
+            st.markdown("**Desocupação × inflação, trimestre a trimestre**")
+            fig_ph = px.scatter(
+                phillips, x="taxa_desocupacao", y="ipca_12m", color="ano",
+                custom_data=["trimestre"], color_continuous_scale="Teal",
+                labels={
+                    "taxa_desocupacao": "Taxa de desocupação (%)",
+                    "ipca_12m": "IPCA acumulado em 12 meses (%)",
+                    "ano": "Ano",
+                },
+            )
+            fig_ph.update_traces(
+                marker=dict(size=11),
+                hovertemplate="%{customdata[0]}: desocupação %{x:.1f}% · IPCA %{y:.1f}%<extra></extra>",
+            )
+            fig_ph.update_layout(margin=dict(t=10, b=10))
+            st.plotly_chart(fig_ph, width="stretch")
+            st.caption(
+                "Cada ponto é um trimestre. O IPCA é nacional (o agregado 1737 só "
+                "publica o índice para o Brasil), então a inflação é a mesma para todas "
+                "as localidades; o que muda de uma para outra é a desocupação."
+            )
+
 # --------------------------------------------------------- caminho do dado
 with aba_caminho:
     st.markdown(
         """
 ```
- API do IBGE (SIDRA)          MongoDB Atlas (bronze)          NeonDB (prata)              Dashboard
- agregado 4093 ──extract──►  JSON bruto de cada carga  ──►   tabela pnadc, 1 linha  ──►  este app
- 5 indicadores × 3 sexos     + data_extracao (histórico)     por indicador/sexo/         (lê só do
- × 33 localidades            transform lê só a última        localidade/trimestre        banco)
-                                                              upsert por chave primária
-        └──────────────── orquestrado pela DAG ibge_pnadc_etl no Airflow (@monthly) ────────────────┘
+ API do IBGE (SIDRA)        MongoDB Atlas (bronze)      NeonDB (prata)        NeonDB (ouro)      Dashboard
+ 4093 mercado de trabalho   JSON bruto de cada carga    pnadc                 poder_de_compra    este app
+ 5436 rendimento real  ──►  + data_extracao        ──►  rendimento       ──►  gap_genero    ──►  (lê só
+ 1737 IPCA (mensal)         (histórico, nada apaga)     ipca                  (SQL cruzando       do banco)
+                            transform lê só a última    upsert por chave      as três)
+        └──────────────────── orquestrado pela DAG ibge_pnadc_etl no Airflow (@monthly) ────────────────────┘
 ```
 """
     )
@@ -366,7 +616,11 @@ with aba_caminho:
     b1, b2, b3, b4 = st.columns(4)
     try:
         bronze = resumo_bronze()
-        b1.metric("Cargas na bronze (MongoDB)", len(bronze["cargas"]))
+        b1.metric(
+            "Cargas na bronze (MongoDB)",
+            len(bronze["cargas"]),
+            help="Somando as três coleções: PNADC, RENDIMENTO e IPCA.",
+        )
         b2.metric("Documentos brutos guardados", bronze["documentos"])
         if bronze["cargas"]:
             ultima = bronze["cargas"][0]["data_extracao"]
@@ -375,10 +629,23 @@ with aba_caminho:
         bronze = None
         b1.warning(f"MongoDB indisponível: {erro}")
     b4.metric(
-        "Registros na prata (NeonDB)",
+        "Registros na prata · tabela pnadc",
         f"{len(df):,}".replace(",", "."),
-        help="Cada linha = indicador × sexo × localidade × trimestre.",
+        help="Cada linha = indicador × sexo × localidade × trimestre. As tabelas "
+        "rendimento e ipca são carregadas pelo mesmo pipeline.",
     )
+    if not ouro.empty:
+        o1, o2 = st.columns(2)
+        o1.metric(
+            "Camada ouro · poder_de_compra",
+            f"{len(ouro):,}".replace(",", "."),
+            help="Renda, inflação e indicadores da PNADC no mesmo registro.",
+        )
+        o2.metric(
+            "Camada ouro · gap_genero",
+            f"{len(gap):,}".replace(",", "."),
+            help="Diferença de renda entre homens e mulheres, por trimestre e localidade.",
+        )
 
     p1, p2, p3 = st.columns(3)
     p1.metric("Valores nulos (dado não divulgado)", f"{df['valor'].isna().sum():,}".replace(",", "."))
