@@ -9,17 +9,20 @@ Pipeline ETL que consome a [API de agregados do IBGE (SIDRA)](https://servicodad
 
 O caminho do dado é **API → MongoDB Atlas (bronze) → transformação em Spark → NeonDB (prata) → camada ouro em SQL → produto**, orquestrado pelo Airflow. O detalhamento completo do projeto, atividade por atividade da disciplina, está em [`docs/DETALHAMENTO.md`](docs/DETALHAMENTO.md) (e em [PDF](docs/DETALHAMENTO.pdf)).
 
-São **três fontes** do IBGE, de **duas pesquisas** e **duas periodicidades**:
+São **quatro fontes** do IBGE, de **duas pesquisas** e **duas periodicidades**:
 
 | Fonte | Agregado | O que traz | Frequência | Linhas |
 |---|---|---|---|---|
 | Mercado de trabalho | 4093 (PNAD Contínua) | Taxa de desocupação, pessoas desocupadas, informalidade, participação e nível da ocupação | trimestral, 2012-T1 a 2026-T2 | 28.710 |
 | Rendimento | 5436 (PNAD Contínua) | Rendimento médio mensal **real**, em R$ | trimestral, 2012-T1 a 2026-T2 | 9.900 |
-| Preços | 1737 (IPCA) | Número-índice e variação de preços ao consumidor | **mensal**, 2012-01 a 2026-10 | 534 |
+| Preços, Brasil | 1737 (IPCA) | Número-índice e variação de preços ao consumidor | **mensal**, 2012-01 a 2026-10 | 534 |
+| Preços, RM do Recife | 1419 + 7060 (IPCA) | Variação de preços na Região Metropolitana do Recife | **mensal**, 2012-01 a 2026-10 | 356 |
 
-Tudo por sexo (Total, Homens e Mulheres, exceto o IPCA, que não tem classificação) e para **Brasil, as 5 Grandes Regiões e as 27 UFs** (o IPCA só existe para o Brasil). O dashboard abre em Pernambuco, mas permite consultar qualquer localidade.
+Tudo por sexo (Total, Homens e Mulheres, exceto o IPCA, que não tem classificação de sexo) e para **Brasil, as 5 Grandes Regiões e as 27 UFs**. Os dois agregados de preços são a exceção: o 1737 só existe para o Brasil, e o par 1419 + 7060 cobre a Região Metropolitana do Recife. O dashboard abre em Pernambuco, mas permite consultar qualquer localidade.
 
-Cruzar as três fontes é o que permite as duas análises da **camada ouro**, que não existem em nenhuma tabela do IBGE: o **poder de compra** (quanto do salário a inflação comeu) e o **gap de renda entre homens e mulheres** por UF.
+A quarta fonte vem **emendada de dois agregados**: o IBGE reorganizou as regiões metropolitanas em 2020 e partiu a série em duas tabelas (o 1419 vai até 2019-12 e o 7060 começa em 2020-01). Nenhuma das duas publica o número-índice, então ele é reconstruído na camada ouro encadeando as variações mensais.
+
+Cruzar as quatro fontes é o que permite as análises da **camada ouro**, que não existem em nenhuma tabela do IBGE: o **poder de compra** (quanto do salário a inflação comeu, medido pela inflação do país e, em Pernambuco, pela da RM do Recife) e o **gap de renda entre homens e mulheres** por UF.
 
 ## Arquitetura
 
@@ -27,23 +30,24 @@ O fluxo usa um banco NoSQL (MongoDB Atlas) e um banco relacional em nuvem (NeonD
 
 ```
 API do IBGE ──► MongoDB Atlas ──► Transformação ──► NeonDB ─────────► NeonDB ──────► Dashboard
-3 agregados     (bronze: JSON      (Spark ou pandas,  (prata: pnadc,     (ouro:          (Streamlit,
+4 fontes        (bronze: JSON      (Spark ou pandas,  (prata: pnadc,     (ouro:          (Streamlit,
 4093 · 5436      bruto de cada      lê só a carga      rendimento,        poder_de_compra  lê só do
-1737             carga, com         mais recente)      ipca; upsert       e gap_genero,    banco)
-                 data_extracao)                        por chave)         SQL sobre a prata)
+1737             carga, com         mais recente)      ipca,              e gap_genero,    banco)
+1419 + 7060      data_extracao)                        ipca_recife;       SQL sobre a prata)
+                                                       upsert por chave)
       └──────────────── orquestrado pela DAG ibge_pnadc_etl no Airflow (@monthly) ────────────────┘
 ```
 
 | Etapa | Classe | Arquivo | Responsabilidade |
 |---|---|---|---|
 | Config | `Fonte` | `src/config.py` | Lê o `.env` **uma única vez** e expõe `MONGODB_URI`, `NEON_URI`, `GPT`, `MODELO`, `TRANSFORM_ENGINE` e os nomes de banco e tabelas. O registro `FONTES` descreve cada fonte (agregado, variáveis, coleção da bronze, tabela da prata, frequência, níveis e classificação), e é dele que o Extract, o Transform, o `main.py` e a DAG tiram o que fazer — acrescentar uma fonte nova é mexer em um lugar só. Todos os outros arquivos importam daqui (nenhum usa `os.getenv`). `get_transformer()` devolve o transformador do engine configurado. |
-| Extract | `Extract` | `src/extract.py` | `agregado` é genérico (`requests.get` + `raise_for_status()`); `pnadc`, `rendimento` e `ipca` são atalhos configurados para cada agregado, que validam os códigos pedidos contra dicionários de classe (`VARIAVEIS_PNADC`, `VARIAVEIS_RENDIMENTO`, `VARIAVEIS_IPCA`, `NIVEIS_TERRITORIAIS`, `UFS`); `por_fonte` escolhe entre eles pelo registro `FONTES`. `extract_collection_from_mongo` recupera do Atlas só a **carga mais recente** (maior `data_extracao`). |
+| Extract | `Extract` | `src/extract.py` | `agregado` é genérico (`requests.get` + `raise_for_status()`); `pnadc`, `rendimento`, `ipca` e `ipca_recife` são atalhos configurados para cada agregado, que validam os códigos pedidos contra dicionários de classe (`VARIAVEIS_PNADC`, `VARIAVEIS_RENDIMENTO`, `VARIAVEIS_IPCA`, `VARIAVEIS_IPCA_LOCAL`, `NIVEIS_TERRITORIAIS`, `UFS`); `ipca_recife` é o único que faz mais de uma requisição, porque emenda os agregados 1419 e 7060 em uma série só; `por_fonte` escolhe entre eles pelo registro `FONTES`. `extract_collection_from_mongo` recupera do Atlas só a **carga mais recente** (maior `data_extracao`). |
 | Transform (padrão) | `SparkTransformer` | `src/transform_spark.py` | Mesma transformação em **Apache Spark** (PySpark): herda de `Transformer` e sobrescreve só `_transformar`, percorrendo as listas e os mapas aninhados do JSON com `explode`. Devolve um `DataFrame` pandas, para o Load não mudar. |
 | Transform (alternativa) | `Transformer` | `src/transform.py` | Converte o JSON bruto em um `DataFrame` pandas com uma linha por variável × categoria × localidade × período, convertendo os símbolos de dado ausente do IBGE em nulo e adicionando nível territorial e Grande Região. Trata as duas frequências: trimestral (com `sexo` e `tri`) e mensal (com `mes`, sem `sexo`). |
-| Load | `Loader`, `TabelaPrata` | `src/load.py` | `load_mongo` acrescenta o dado bruto ao Atlas com `data_extracao`; `load_neon` faz **upsert** de qualquer uma das três tabelas da prata (o esquema de cada uma é um `TabelaPrata`); `count_neon` conta os registros de uma carga; `load_ouro` recalcula em SQL as duas tabelas da camada ouro; `load_sqlite` grava em um SQLite local (usado na primeira entrega e mantido na classe, mas desativado no `main.py`). |
+| Load | `Loader`, `TabelaPrata` | `src/load.py` | `load_mongo` acrescenta o dado bruto ao Atlas com `data_extracao`; `load_neon` faz **upsert** de qualquer uma das quatro tabelas da prata (o esquema de cada uma é um `TabelaPrata`); `count_neon` conta os registros de uma carga; `load_ouro` recalcula em SQL as duas tabelas da camada ouro; `load_sqlite` grava em um SQLite local (usado na primeira entrega e mantido na classe, mas desativado no `main.py`). |
 | Produto | — | `dashboard/app.py` | Dashboard Streamlit que lê a tabela `pnadc` e as duas tabelas da ouro no NeonDB (e o resumo das cargas do Atlas) com as conexões do `config.py`. |
 
-O `main.py` roda, **para cada fonte**, a mesma sequência: extrair da API, gravar no Atlas, recuperar do Atlas, transformar, gravar no NeonDB e conferir se a quantidade de registros da bronze é igual à da tabela final (se não for, o pipeline falha). No fim, com as três tabelas carregadas, recalcula a camada ouro. URL base, códigos dos agregados, período padrão e caminho do SQLite são atributos definidos no `__init__` de cada classe.
+O `main.py` roda, **para cada fonte**, a mesma sequência: extrair da API, gravar no Atlas, recuperar do Atlas, transformar, gravar no NeonDB e conferir se a quantidade de registros da bronze é igual à da tabela final (se não for, o pipeline falha). No fim, com as quatro tabelas carregadas, recalcula a camada ouro. URL base, códigos dos agregados, período padrão e caminho do SQLite são atributos definidos no `__init__` de cada classe.
 
 ## Como executar
 
@@ -82,7 +86,7 @@ Requisitos: Python 3.12+ e [uv](https://docs.astral.sh/uv/).
    TRANSFORM_ENGINE=pandas uv run main.py
    ```
 
-   O pipeline roda as três fontes, uma depois da outra, e termina recalculando a
+   O pipeline roda as quatro fontes, uma depois da outra, e termina recalculando a
    camada ouro. A execução completa leva cerca de 1 minuto.
 
 4. (Opcional) Rode os testes, que conferem se os dois engines produzem o mesmo
@@ -96,11 +100,12 @@ Requisitos: Python 3.12+ e [uv](https://docs.astral.sh/uv/).
 
 | Destino | Onde | O que contém |
 |---|---|---|
-| MongoDB Atlas | banco `IBGE`, coleções `PNADC`, `RENDIMENTO` e `IPCA` | Camada bronze: a resposta bruta da API de **cada** execução, marcada com `data_extracao` (UTC). Nada é apagado. |
+| MongoDB Atlas | banco `IBGE`, coleções `PNADC`, `RENDIMENTO`, `IPCA` e `IPCA_RECIFE` | Camada bronze: a resposta bruta da API de **cada** execução, marcada com `data_extracao` (UTC). Nada é apagado. |
 | NeonDB | tabela `pnadc` | Camada prata: **28.710 registros** (5 indicadores × 3 sexos × 33 localidades × 58 trimestres), dos quais 5.325 são nulos (dado não divulgado pelo IBGE). |
 | NeonDB | tabela `rendimento` | Camada prata: **9.900 registros** (2 variáveis × 3 sexos × 33 localidades × 50 trimestres), sem nulos. |
 | NeonDB | tabela `ipca` | Camada prata: **534 registros** (3 variáveis × 178 meses, só Brasil), sem nulos. |
-| NeonDB | tabela `poder_de_compra` | Camada ouro: **4.950 linhas** (33 localidades × 3 sexos × 50 trimestres) com renda real, renda a preços da época, IPCA do trimestre, desocupação e informalidade no mesmo registro. |
+| NeonDB | tabela `ipca_recife` | Camada prata: **356 registros** (2 variáveis × 178 meses, só a RM do Recife), com 22 nulos: a variação acumulada em 12 meses não existe nos 11 primeiros meses de cada um dos dois agregados emendados. |
+| NeonDB | tabela `poder_de_compra` | Camada ouro: **4.950 linhas** (33 localidades × 3 sexos × 50 trimestres) com renda real, renda a preços da época, IPCA do trimestre, desocupação e informalidade no mesmo registro. Nas 150 linhas de Pernambuco, também a renda recalculada pela inflação da RM do Recife. |
 | NeonDB | tabela `gap_genero` | Camada ouro: **1.650 linhas** (33 localidades × 50 trimestres) com a renda de homens e de mulheres e a diferença em R$ e em %. |
 
 Colunas da tabela `pnadc` (a tabela `rendimento` tem exatamente as mesmas):
@@ -119,7 +124,7 @@ Colunas da tabela `pnadc` (a tabela `rendimento` tem exatamente as mesmas):
 
 Chave primária: `(variavel_id, sexo, nivel, localidade_id, periodo)`. O `nivel` entra na chave porque o IBGE reusa códigos entre níveis: o Brasil e a região Norte têm, os dois, o código `1`. A validação bronze × NeonDB descobriu isso. Sem o `nivel`, 870 linhas colidiam e uma delas era descartada.
 
-A tabela `ipca` é a exceção: como o agregado 1737 é mensal e não tem classificação, ela tem `mes` em lugar de `tri`, não tem `sexo` nem `regiao`, e a chave é `(variavel_id, nivel, localidade_id, periodo)`.
+As tabelas `ipca` e `ipca_recife` são a exceção: como os agregados de preços são mensais e não entram por sexo, elas têm `mes` em lugar de `tri`, não têm `sexo` nem `regiao`, e a chave é `(variavel_id, nivel, localidade_id, periodo)`. As duas compartilham o mesmo esquema, e é por isso que a série emendada de dois agregados cabe em uma tabela só.
 
 Para conferir o resultado no NeonDB, use o **SQL Editor** do painel:
 
@@ -161,8 +166,8 @@ sqlite3 data/ibge.db "SELECT * FROM pnadc LIMIT 5;"
 |---|---|
 | **Camada bronze** (dado bruto no MongoDB) | Coleção `IBGE.PNADC` no Atlas guarda o JSON da API de **cada** carga, marcado com `data_extracao`, sem apagar o histórico. |
 | **Camada prata** (dado tratado no Neon) | Tabelas `pnadc`, `rendimento` e `ipca` no NeonDB, com esquema fixo, tipos, chave primária e nulos no lugar dos símbolos do IBGE. |
-| **Camada ouro** (dado derivado, pronto para análise) | Tabelas `poder_de_compra` e `gap_genero`, calculadas **em SQL** a partir das três tabelas da prata e reconstruídas a cada execução. São elas que respondem as perguntas do projeto. |
-| **Mais de uma fonte, com periodicidades diferentes** | Duas pesquisas (PNAD Contínua e IPCA) e três agregados (4093, 5436 e 1737), um deles mensal e os outros trimestrais. O registro `FONTES` descreve cada uma, e o mesmo código trata todas. |
+| **Camada ouro** (dado derivado, pronto para análise) | Tabelas `poder_de_compra` e `gap_genero`, calculadas **em SQL** a partir das quatro tabelas da prata e reconstruídas a cada execução. São elas que respondem as perguntas do projeto. |
+| **Mais de uma fonte, com periodicidades diferentes** | Duas pesquisas (PNAD Contínua e IPCA) e cinco agregados (4093, 5436, 1737, 1419 e 7060), três deles mensais e os outros trimestrais. O registro `FONTES` descreve cada uma, e o mesmo código trata todas. |
 | **Carga idempotente** | Bronze: cada carga tem sua `data_extracao` e a transformação lê só a última, então reprocessar não mistura cargas. Prata: `load_neon` faz *upsert* (`INSERT ... ON CONFLICT (chave) DO UPDATE`) a partir de uma tabela de staging, numa única transação. Rodar o pipeline duas vezes seguidas deixa a tabela com os mesmos 28.710 registros. |
 | **Validação da carga** | O Transform confere linhas do DataFrame × pares (série, período) da bronze; o `main.py` e a task `validar_neon` conferem a bronze × as linhas da carga no NeonDB. Se a contagem não bate, o pipeline falha. |
 | **Transformação com Spark** | `SparkTransformer` (PySpark) é o engine padrão da etapa de transformação, com `explode` das listas e dos mapas aninhados do JSON; `Transformer` (pandas) continua disponível por `TRANSFORM_ENGINE=pandas`, e um teste garante que os dois dão o mesmo resultado. |
@@ -172,7 +177,7 @@ sqlite3 data/ibge.db "SELECT * FROM pnadc LIMIT 5;"
 
 ## Análises do projeto (camada ouro)
 
-A primeira versão do projeto só tinha a série de desemprego da PNAD Contínua — a mesma dos exemplos da aula. A revisão de novembro acrescentou **rendimento** (agregado 5436) e **IPCA** (agregado 1737) justamente para o projeto ter análise própria, que nenhuma das três tabelas responde sozinha.
+A primeira versão do projeto só tinha a série de desemprego da PNAD Contínua — a mesma dos exemplos da aula. A revisão de novembro acrescentou **rendimento** (agregado 5436) e **IPCA** (agregado 1737) justamente para o projeto ter análise própria, que nenhuma das três tabelas responde sozinha, e depois o **IPCA da Região Metropolitana do Recife** (1419 + 7060), para a inflação da conta ser a do lugar que o projeto estuda.
 
 As duas tabelas da ouro são calculadas por SQL em `Loader.load_ouro` (`src/load.py`), dentro de uma única transação, e **reconstruídas inteiras** a cada execução: elas são uma função das tabelas da prata, então recalcular é mais simples e mais correto do que atualizar linha a linha.
 
@@ -191,6 +196,15 @@ A coluna que só existe por causa do cruzamento é a **`renda_corrente`**. O IBG
 Ou seja: o salário médio nominal mais que dobrou, mas o ganho **real** em 14 anos foi de 18%. As duas linhas se encontram no trimestre-base, como tem de ser.
 
 **Conferência:** a `renda_corrente` média anual que o pipeline calcula para o Brasil em 2024 é R$ 3.212; o rendimento **nominal** que o IBGE publica para o mesmo ano (agregado 4660) é R$ 3.209 — 0,1% de diferença. Em 2025, R$ 3.510 contra R$ 3.555 (1,3%). A reconstrução bate com o dado publicado.
+
+**A inflação daqui, não a do país.** A conta acima usa o IPCA do Brasil, porque é só para o Brasil que o agregado 1737 publica o índice. Com a quarta fonte, as linhas de Pernambuco ganham a coluna **`renda_real_local`**: a mesma renda nominal reconstruída acima, trazida a preços de hoje pelo IPCA da Região Metropolitana do Recife. Como nenhum dos dois agregados regionais publica o número-índice, ele é reconstruído em SQL encadeando as variações mensais — `indice(t) = 100 × Π (1 + variação/100)`, que vira `exp(SUM(ln(...)))` sobre uma janela acumulada. Se faltasse um mês, o índice ficaria nulo dali para frente, em vez de tratar o mês ausente como inflação zero.
+
+| Pernambuco, pessoas ocupadas | 2012-T1 | 2026-T2 | Ganho real |
+|---|---|---|---|
+| Renda a preços de hoje, pelo IPCA do Brasil (`renda_real`) | R$ 2.521 | R$ 2.778 | **+10,2%** |
+| Renda a preços de hoje, pelo IPCA da RM do Recife (`renda_real_local`) | R$ 2.541 | R$ 2.778 | **+9,3%** |
+
+Em 14 anos a inflação acumulada na RM do Recife foi de **123,8%**, contra 122,1% do Brasil. A diferença parece pequena, mas come **0,9 ponto percentual** do ganho real de quem trabalha em Pernambuco — um nono do ganho do período.
 
 ### 2. `gap_genero` — a diferença de renda entre homens e mulheres
 
@@ -216,7 +230,7 @@ A etapa de transformação tem **dois engines**, escolhidos pela variável `TRAN
 | Spark (padrão) | `SparkTransformer` | `src/transform_spark.py` |
 | pandas | `Transformer` | `src/transform.py` |
 
-`SparkTransformer` **herda** de `Transformer` e reaproveita dele o que não depende do motor de cálculo: os símbolos de dado ausente do SIDRA (`VALORES_AUSENTES`, `VALOR_ZERO_ABSOLUTO`), o mapa de Grandes Regiões (`REGIOES`), as colunas de cada frequência (`COLUNAS_TRIMESTRAL`, `COLUNAS_MENSAL`) e `contar_registros_brutos`. Só o método interno `_transformar` é sobrescrito: como os atalhos públicos (`transform_pnadc`, `transform_rendimento`, `transform_ipca` e `transformar`) chamam esse método, as três fontes passam a rodar em Spark sem nenhuma linha a mais. O contrato público é o mesmo (recebe o JSON bruto, devolve um `DataFrame` pronto para o Load) — por isso `Extract`, `Loader`, o `main.py`, a DAG e o dashboard não mudam ao trocar o engine. Quem decide é `get_transformer()`, em `src/config.py`.
+`SparkTransformer` **herda** de `Transformer` e reaproveita dele o que não depende do motor de cálculo: os símbolos de dado ausente do SIDRA (`VALORES_AUSENTES`, `VALOR_ZERO_ABSOLUTO`), o mapa de Grandes Regiões (`REGIOES`), as colunas de cada frequência (`COLUNAS_TRIMESTRAL`, `COLUNAS_MENSAL`) e `contar_registros_brutos`. Só o método interno `_transformar` é sobrescrito: como os atalhos públicos (`transform_pnadc`, `transform_rendimento`, `transform_ipca` e `transformar`) chamam esse método, as quatro fontes passam a rodar em Spark sem nenhuma linha a mais. O contrato público é o mesmo (recebe o JSON bruto, devolve um `DataFrame` pronto para o Load) — por isso `Extract`, `Loader`, o `main.py`, a DAG e o dashboard não mudam ao trocar o engine. Quem decide é `get_transformer()`, em `src/config.py`.
 
 Como a transformação em Spark funciona:
 
@@ -292,22 +306,22 @@ uv run python -m streamlit run dashboard/app.py
 python -m streamlit run dashboard/app.py
 ```
 
-**Filtros** (barra lateral): localidade (Brasil, 5 regiões ou 27 UFs; padrão Pernambuco), sexo e intervalo de anos.
+**Filtros** (em uma linha no topo, valendo para todas as abas): localidade (Brasil, 5 regiões ou 27 UFs; padrão Pernambuco), sexo, indicador e intervalo de anos. Ficavam na barra lateral, que custava 450px de largura em todas as telas; na linha de cima ocupam 86px de altura e devolvem a página inteira para o gráfico.
 
-**Indicadores** (`st.metric`, no topo): o valor mais recente dos 5 indicadores na localidade escolhida, com a variação em relação ao trimestre anterior. A cor do delta respeita o sentido do indicador: desocupação caindo fica verde, participação caindo fica vermelho.
+**Indicadores** (no topo): o indicador escolhido no filtro ganha um cartão grande, com o número em 58px e uma minissérie dos últimos 17 trimestres; os outros quatro ficam ao lado, em `st.metric`. Cinco métricas do mesmo tamanho não dizem por onde começar a ler. A cor da variação respeita o sentido do indicador: desocupação caindo fica verde, participação caindo fica vermelho.
+
+**Cor:** o laranja `#ff6002` é o mesmo da apresentação, e com o azul `#1F6FEB` forma o único par que carrega significado — validado para daltonismo (ΔE 30,9 em protanopia, contra um mínimo de 8). Os cinzas são contexto, não cor: quem lidera cada gráfico é a localidade escolhida, e o resto é régua. Como o laranja fica pouco abaixo do contraste mínimo contra o branco (2,95:1 para 3:1 exigidos), todo gráfico traz o valor escrito na ponta da linha e uma tabela em **"Ver tabela"** — é isso que torna a cor legível sem depender de enxergá-la bem.
 
 **Abas:**
 
 | Aba | O que mostra |
 |---|---|
 | 📈 Evolução | Série trimestral do indicador escolhido para a localidade, a sua Grande Região e o Brasil (ex.: PE × Nordeste × Brasil), com um texto comparando o trimestre mais recente. Trimestres sem dado aparecem como lacuna sombreada, nunca como zero. |
-| 🏆 Ranking das UFs | As 27 UFs ordenadas pelo indicador num trimestre escolhido, com a UF selecionada em destaque, as demais UFs da mesma região em verde, a média do Brasil como linha de referência e a **posição** da UF (`st.metric`). |
+| 🏆 Ranking das UFs | As 27 UFs ordenadas pelo indicador num trimestre escolhido: a UF selecionada em laranja, as demais da mesma região em cinza médio, o restante em cinza claro, a média do Brasil como linha de referência e a **posição** da UF. |
 | ⚖️ Homens × Mulheres | Série por sexo e a diferença Mulheres − Homens (mais recente, quanto mudou desde o início e a média do período). |
-| 💰 Renda e gap de gênero | **(camada ouro)** Renda média de homens e mulheres na localidade, o gap em R$ e em %, quanto ele mudou desde 2012, a série de renda por sexo e o ranking do gap nas 27 UFs. |
+| 💰 Renda e gap de gênero | **(camada ouro)** Renda média de homens e mulheres na localidade, o gap em R$ e em %, quanto ele mudou desde 2012, as duas séries com **a faixa entre elas sombreada** (o gap vira o objeto desenhado, em vez de algo que se infere comparando duas linhas) e o ranking do gap nas 27 UFs. A linha "Total" não entra: ela é a média das outras duas. |
 | 🛒 Inflação e poder de compra | **(camada ouro)** A mesma renda vista de duas maneiras — a preços de hoje e a preços da época, reconstruída com o IPCA —, o ganho real contra a inflação acumulada do período, e a dispersão desocupação × IPCA em 12 meses, trimestre a trimestre. |
 | 🛠️ Caminho do dado | O fluxo API → bronze → prata → produto, com números ao vivo: quantidade de cargas e documentos na bronze (MongoDB), data da última extração, registros e nulos na prata (NeonDB), e uma amostra da tabela. Pensada para a apresentação. |
-
-> Os quatro prints abaixo são das abas que já existiam na entrega anterior; as duas abas novas ainda não têm print no repositório.
 
 **📈 Evolução:** taxa de desocupação de Pernambuco × Nordeste × Brasil, com a lacuna da pandemia (2020–2021) sombreada.
 
@@ -321,6 +335,14 @@ python -m streamlit run dashboard/app.py
 
 ![Aba Homens × Mulheres](docs/dashboard-homens-mulheres.png)
 
+**💰 Renda e gap de gênero** (camada ouro): renda de homens e mulheres em Pernambuco, com o gap em R$ e em %.
+
+![Aba Renda e gap de gênero](docs/dashboard-renda-gap.png)
+
+**🛒 Inflação e poder de compra** (camada ouro): a mesma renda a preços de hoje e a preços da época, reconstruída com o IPCA.
+
+![Aba Inflação e poder de compra](docs/dashboard-poder-de-compra.png)
+
 **🛠️ Caminho do dado:** o fluxo API → bronze → prata → produto, com os números ao vivo do MongoDB e do NeonDB.
 
 ![Aba Caminho do dado](docs/dashboard-caminho-do-dado.png)
@@ -328,7 +350,7 @@ python -m streamlit run dashboard/app.py
 ## Roteiro da apresentação (caminho do dado)
 
 1. **API pública:** abrir a URL que o `Extract` monta, por exemplo `https://servicodados.ibge.gov.br/api/v3/agregados/4093/periodos/202602/variaveis/4099?localidades=N3[26]&classificacao=2[all]`, e mostrar o JSON com os símbolos `...`. Em seguida, a do IPCA (`.../agregados/1737/periodos/202601-202610/variaveis/2266?localidades=N1[all]`), para mostrar que é outra pesquisa, mensal e sem classificação.
-2. **Pipeline:** na UI do Airflow, disparar a DAG `ibge_pnadc_etl` e mostrar os três ramos, as 19 tasks e o log de `validar_neon_pnadc` (`28710 registros ... = 28710 na bronze`). Sem Docker, dá para usar `uv run main.py`.
+2. **Pipeline:** na UI do Airflow, disparar a DAG `ibge_pnadc_etl` e mostrar os quatro ramos, as 25 tasks e o log de `validar_neon_pnadc` (`28710 registros ... = 28710 na bronze`). Sem Docker, dá para usar `uv run main.py`.
 3. **Bronze:** no MongoDB Atlas (Browse Collections → `IBGE.PNADC`, `IBGE.RENDIMENTO`, `IBGE.IPCA`), mostrar os documentos brutos e o campo `data_extracao` de cada carga.
 4. **Prata:** no SQL Editor do Neon, rodar as consultas da seção [Resultado](#resultado).
 5. **Ouro:** rodar as duas últimas consultas daquela seção — o ranking do gap por UF e o salário de PE a preços de hoje × a preços da época — e lembrar que nenhuma tabela do IBGE responde isso sozinha.
@@ -339,12 +361,13 @@ python -m streamlit run dashboard/app.py
 
 A pipeline também roda orquestrada pelo [Apache Airflow](https://airflow.apache.org/), usando o [Astro CLI](https://www.astronomer.io/docs/astro/cli/overview) da Astronomer, que sobe o Airflow localmente em containers Docker. A DAG `ibge_pnadc_etl` (`dags/ibge_etl_dag.py`) transforma cada etapa do `main.py` em uma task, chamando os mesmos métodos das classes `Extract`, `Transformer` e `Loader`:
 
-As tasks são genéricas e recebem o nome da fonte; um laço sobre o registro `FONTES` as instancia uma vez para cada agregado, com `.override(task_id=...)`. São **três ramos paralelos de seis tasks**, que se encontram na task final da camada ouro:
+As tasks são genéricas e recebem o nome da fonte; um laço sobre o registro `FONTES` as instancia uma vez para cada agregado, com `.override(task_id=...)`. São **quatro ramos paralelos de seis tasks** (25 no total), que se encontram na task final da camada ouro. A quarta fonte não exigiu nenhuma linha nova aqui: o laço é sobre `FONTES`.
 
 ```
-extrair_api_pnadc ──► carregar_mongo_pnadc ──► … ──► validar_neon_pnadc ──────┐
-extrair_api_rendimento ──► … ─────────────────────► validar_neon_rendimento ──┼──► construir_ouro
-extrair_api_ipca ──► … ───────────────────────────► validar_neon_ipca ────────┘
+extrair_api_pnadc ──► carregar_mongo_pnadc ──► … ──► validar_neon_pnadc ───────┐
+extrair_api_rendimento ──► … ─────────────────────► validar_neon_rendimento ───┼──► construir_ouro
+extrair_api_ipca ──► … ───────────────────────────► validar_neon_ipca ─────────┤
+extrair_api_ipca_recife ──► … ────────────────────► validar_neon_ipca_recife ──┘
 ```
 
 | Task (por fonte) | O que faz |
@@ -355,9 +378,9 @@ extrair_api_ipca ──► … ────────────────�
 | `transformar_<fonte>` | Converte o JSON em `DataFrame` com o engine configurado (`get_transformer().transformar`; Spark por padrão). |
 | `carregar_neon_<fonte>` | Faz upsert do `DataFrame` na tabela da prata correspondente (`Loader.load_neon`). |
 | `validar_neon_<fonte>` | Confere se o NeonDB tem, com a `data_extracao` desta carga, a mesma quantidade de registros da bronze; falha caso contrário. |
-| `construir_ouro` | Depois que as três fontes passam na validação, recalcula em SQL `poder_de_compra` e `gap_genero` (`Loader.load_ouro`). |
+| `construir_ouro` | Depois que as quatro fontes passam na validação, recalcula em SQL `poder_de_compra` e `gap_genero` (`Loader.load_ouro`). |
 
-Os dados passam de uma task para a outra por XCom. Cada task tem 2 *retries*, com 1 minuto de intervalo, e a DAG está agendada para rodar mensalmente (`@monthly`, sem *catchup*). Se uma task falha, as seguintes ficam como `upstream_failed`, então dá pra ver na UI em qual etapa e em qual fonte ocorreu o erro — e a camada ouro não é recalculada com dado pela metade, porque depende das três validações.
+Os dados passam de uma task para a outra por XCom. Cada task tem 2 *retries*, com 1 minuto de intervalo, e a DAG está agendada para rodar mensalmente (`@monthly`, sem *catchup*). Se uma task falha, as seguintes ficam como `upstream_failed`, então dá pra ver na UI em qual etapa e em qual fonte ocorreu o erro — e a camada ouro não é recalculada com dado pela metade, porque depende das quatro validações.
 
 `tests/dags/test_dag_integrity.py` confere exatamente isso: que existem as seis etapas para cada fonte de `FONTES`, que dentro de cada fonte uma depende da anterior, e que `construir_ouro` depende da validação de todas.
 
@@ -424,10 +447,10 @@ Testado: `listar_tabelas` → `['gap_genero', 'ipca', 'pnadc', 'poder_de_compra'
 - [x] Todas as séries da API chegam ao destino (sem índices fixos no Transform), com a contagem bronze × NeonDB conferida a cada execução.
 - [x] Dados ausentes do IBGE (`...`, `..`, `X`) gravados como nulo, e não como zero.
 - [x] Camada bronze com histórico de cargas (`data_extracao`), e transformação lendo só a mais recente.
-- [x] Dashboard Streamlit (`dashboard/app.py`) lendo do NeonDB, com filtros, gráficos e indicadores (`st.metric`).
+- [x] Dashboard Streamlit (`dashboard/app.py`) lendo do NeonDB, com filtros, gráficos e indicadores (`st.metric`), paleta validada para daltonismo e tabela em cada gráfico.
 - [x] Produto de dados (Observatório do mercado de trabalho) com 5 indicadores, 33 localidades e a aba "Caminho do dado" para a apresentação.
 - [x] Carga idempotente no NeonDB (upsert por chave primária), verificada rodando o pipeline duas vezes.
 - [x] Transformação com **Spark** (`SparkTransformer`, PySpark 4.3), como engine padrão do pipeline, com o engine pandas mantido como alternativa e um teste comparando os dois.
-- [x] **Mais de uma análise**: além do desemprego da aula, o pipeline traz rendimento real (agregado 5436) e IPCA (agregado 1737), de duas pesquisas e duas periodicidades.
-- [x] **Camada ouro** com as análises próprias do projeto (`poder_de_compra` e `gap_genero`), calculada em SQL sobre as três tabelas da prata e exposta em duas abas do dashboard.
+- [x] **Mais de uma análise**: além do desemprego da aula, o pipeline traz rendimento real (agregado 5436), IPCA do Brasil (1737) e IPCA da RM do Recife (1419 + 7060), de duas pesquisas e duas periodicidades.
+- [x] **Camada ouro** com as análises próprias do projeto (`poder_de_compra` e `gap_genero`), calculada em SQL sobre as quatro tabelas da prata e exposta em duas abas do dashboard.
 - [x] Detalhamento do projeto em [`docs/DETALHAMENTO.md`](docs/DETALHAMENTO.md) e [`docs/DETALHAMENTO.pdf`](docs/DETALHAMENTO.pdf).

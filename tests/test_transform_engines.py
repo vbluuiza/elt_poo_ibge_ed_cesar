@@ -2,7 +2,9 @@
 Garante que os dois engines de transformação (pandas e Spark) produzem
 exatamente o mesmo DataFrame a partir do mesmo dado bruto da API do IBGE, nas
 duas frequências do projeto: a trimestral da PNAD Contínua (com classificação
-de sexo) e a mensal do IPCA (sem classificação nenhuma).
+de sexo) e a mensal do IPCA (do Brasil, sem classificação nenhuma, e da Região
+Metropolitana do Recife, que tem classificação de produto mas sai no mesmo
+esquema mensal, sem coluna de categoria).
 
 É esse teste que permite trocar `TRANSFORM_ENGINE` entre `spark` e `pandas`
 sem mudar o conteúdo das tabelas no NeonDB.
@@ -226,3 +228,61 @@ def test_transformar_escolhe_o_esquema_pela_fonte(
     pd.testing.assert_frame_equal(
         trimestral, transformer.transform_pnadc(bruto_completo), check_dtype=False
     )
+
+
+# ------------------------------------------- fonte mensal com classificação
+@pytest.fixture(scope="module")
+def bruto_ipca_recife() -> list[dict]:
+    """
+    Dado bruto real do IPCA da RM do Recife (agregados 1419 e 7060), recortado
+    na virada de 2019 para 2020. Tem duas particularidades que nenhuma outra
+    fonte do projeto tem: a série vem emendada de dois agregados (quatro itens
+    na lista, dois por trecho) e o agregado tem classificação (a árvore de
+    produtos do IPCA), apesar de a tabela final ser a mensal, sem categoria.
+    """
+    with (Path(__file__).parent / "fixtures" / "ipca_recife_bruto.json").open(
+        encoding="utf-8"
+    ) as f:
+        return json.load(f)
+
+
+def test_engines_concordam_no_ipca_do_recife(bruto_ipca_recife, spark_transformer):
+    """
+    pandas e Spark também concordam na fonte emendada e com classificação.
+
+    É o caso mais sutil dos dois engines: o `SparkTransformer` decide se
+    explode a classificação pelas colunas da frequência, e esta é a única
+    fonte em que ter classificação e sair no esquema mensal acontecem juntos.
+    """
+    df_pandas = Transformer().transform_ipca(bruto_ipca_recife)
+    df_spark = spark_transformer.transform_ipca(bruto_ipca_recife)
+
+    chave = ["variavel_id", "nivel", "localidade_id", "periodo"]
+    ordenar = lambda d: (  # noqa: E731
+        d.sort_values(chave).reset_index(drop=True).reindex(columns=sorted(d.columns))
+    )
+
+    assert list(df_spark.columns) == Transformer.COLUNAS_MENSAL
+    pd.testing.assert_frame_equal(
+        ordenar(df_pandas), ordenar(df_spark), check_dtype=False
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "spark"])
+def test_ipca_do_recife_emenda_os_dois_agregados(
+    engine, bruto_ipca_recife, spark_transformer
+):
+    """
+    A emenda dos dois agregados não duplica mês nem perde a localidade: cada
+    par (variável, mês) aparece uma vez só, e a localidade é a RM do Recife.
+    """
+    transformer = spark_transformer if engine == "spark" else Transformer()
+    df = transformer.transform_ipca(bruto_ipca_recife)
+
+    chave = ["variavel_id", "nivel", "localidade_id", "periodo"]
+    assert not df.duplicated(subset=chave).any()
+    assert set(df["localidade_id"]) == {2601}
+    # os dois trechos estão na mesma tabela: 2019 vem do 1419 e 2020, do 7060
+    assert {2019, 2020} <= set(df["ano"])
+    # a classificação de produto não virou coluna: o esquema é o mensal
+    assert "sexo" not in df.columns

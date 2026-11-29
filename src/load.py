@@ -2,10 +2,10 @@
 Cargas do pipeline: camada bronze (MongoDB Atlas), camada prata (NeonDB) e
 camada ouro (tabelas derivadas, calculadas em SQL a partir da prata).
 
-As três tabelas da prata têm esquemas diferentes — as duas séries
-trimestrais da PNAD Contínua têm `sexo` e `tri`, a série mensal do IPCA tem
-`mes` e não tem `sexo` —, então cada uma é descrita por um objeto
-`TabelaPrata` e o mesmo `load_neon` carrega qualquer uma delas.
+As tabelas da prata têm esquemas diferentes — as duas séries trimestrais da
+PNAD Contínua têm `sexo` e `tri`, as duas séries mensais do IPCA têm `mes` e
+não têm `sexo` —, então cada uma é descrita por um objeto `TabelaPrata` e o
+mesmo `load_neon` carrega qualquer uma delas.
 """
 
 import json
@@ -22,6 +22,9 @@ from sqlalchemy import create_engine, text
 
 from src.config import (
     FONTES,
+    IPCA_LOCAL_UF,
+    IPCA_LOCAL_VARIAVEL_12_MESES,
+    IPCA_LOCAL_VARIAVEL_MENSAL,
     IPCA_VARIAVEL_12_MESES,
     IPCA_VARIAVEL_INDICE,
     MONGODB_URI,
@@ -280,7 +283,9 @@ class Loader:
     # das três tabelas da prata, e é nelas que está a análise do projeto.
     #
     #   poder_de_compra  renda real + inflação + desocupação e informalidade,
-    #                    no mesmo registro (trimestre x localidade x sexo)
+    #                    no mesmo registro (trimestre x localidade x sexo),
+    #                    e, em Pernambuco, a renda real recalculada com a
+    #                    inflação da RM do Recife em vez da do Brasil
     #   gap_genero       a diferença entre homens e mulheres, em R$ e em %,
     #                    derivada da tabela acima
     #
@@ -302,6 +307,9 @@ class Loader:
         "renda_corrente": "DOUBLE PRECISION",
         "ipca_indice": "DOUBLE PRECISION",
         "ipca_12m": "DOUBLE PRECISION",
+        "renda_real_local": "DOUBLE PRECISION",
+        "ipca_indice_local": "DOUBLE PRECISION",
+        "ipca_12m_local": "DOUBLE PRECISION",
         "taxa_desocupacao": "DOUBLE PRECISION",
         "taxa_informalidade": "DOUBLE PRECISION",
         "atualizado_em": "TIMESTAMPTZ NOT NULL DEFAULT now()",
@@ -328,6 +336,23 @@ class Loader:
     }
     OURO_GAP_GENERO_CHAVE = ["nivel", "localidade_id", "periodo"]
 
+    def _alteracoes(self, nome: str, colunas: dict[str, str]) -> list[str]:
+        """
+        Monta os ALTER TABLE que acrescentam colunas novas a uma tabela da
+        ouro que já existe. O CREATE TABLE IF NOT EXISTS não altera tabela
+        existente, então sem isto uma coluna nova (como as do IPCA local)
+        só apareceria em banco novo.
+
+        Atributos:
+            nome: nome da tabela
+            colunas: coluna -> tipo SQL
+        """
+        return [
+            f"ALTER TABLE {nome} ADD COLUMN IF NOT EXISTS {coluna} "
+            f"{tipo.replace(' NOT NULL', '')}"
+            for coluna, tipo in colunas.items()
+        ]
+
     def _ddl(self, nome: str, colunas: dict[str, str], chave: list[str]) -> str:
         """
         Monta o CREATE TABLE IF NOT EXISTS de uma tabela da camada ouro.
@@ -352,6 +377,19 @@ class Loader:
     # trimestre e o índice do trimestre-base devolve o valor a preços
     # correntes da época — quanto a pessoa realmente recebia naquele
     # trimestre. É o cruzamento que exige as duas pesquisas juntas.
+    #
+    # `renda_real_local` responde "e se a conta fosse feita com a inflação
+    # daqui?": pega a renda nominal reconstruída acima e a traz para os
+    # preços do trimestre-base pelo IPCA da Região Metropolitana do Recife,
+    # em vez do IPCA do Brasil que o IBGE usa. É preenchida só nas linhas de
+    # Pernambuco, as únicas que esse índice representa. Comparar as duas
+    # colunas mostra quanto do ganho real do estado a inflação local come.
+    # Como os agregados regionais não publicam o número-índice, ele é
+    # reconstruído aqui encadeando as variações mensais —
+    # indice(t) = 100 x produto de (1 + variacao/100) até t —, o que em SQL
+    # vira exp(soma dos logaritmos) sobre uma janela acumulada. Se faltar um
+    # mês, o índice fica nulo dali para frente, em vez de tratar o mês que
+    # falta como inflação zero e errar o resto da série em silêncio.
     SQL_PODER_COMPRA = """
         WITH ipca_mes AS (
             SELECT ano, mes,
@@ -369,6 +407,31 @@ class Loader:
             GROUP BY ano, (mes - 1) / 3 + 1
             HAVING COUNT(indice) = 3
         ),
+        -- IPCA da RM do Recife: só variação, sem número-índice publicado
+        ipca_local_mes AS (
+            SELECT ano, mes,
+                   MAX(valor) FILTER (WHERE variavel_id = :var_local_mensal) AS var_mes,
+                   MAX(valor) FILTER (WHERE variavel_id = :var_local_12m) AS var_12m
+            FROM ipca_recife
+            GROUP BY ano, mes
+        ),
+        ipca_local_indice AS (
+            SELECT ano, mes, var_12m,
+                   CASE WHEN COUNT(var_mes) OVER janela = COUNT(*) OVER janela
+                        THEN 100 * exp(SUM(ln(1 + var_mes / 100)) OVER janela)
+                   END AS indice
+            FROM ipca_local_mes
+            WINDOW janela AS (ORDER BY ano, mes)
+        ),
+        ipca_local_tri AS (
+            SELECT ano,
+                   (mes - 1) / 3 + 1 AS tri,
+                   AVG(indice) AS ipca_indice,
+                   MAX(var_12m) FILTER (WHERE mod(mes, 3) = 0) AS ipca_12m
+            FROM ipca_local_indice
+            GROUP BY ano, (mes - 1) / 3 + 1
+            HAVING COUNT(indice) = 3
+        ),
         renda AS (
             SELECT periodo, ano, tri, nivel, localidade_id, localidade, regiao,
                    sexo, valor AS renda_real
@@ -377,14 +440,18 @@ class Loader:
         ),
         -- trimestre a cujos preços a série real do IBGE está expressa:
         -- o último trimestre com renda divulgada
+        trimestre_base AS (
+            SELECT r.ano, r.tri FROM renda r
+            WHERE r.renda_real IS NOT NULL
+            ORDER BY r.periodo DESC LIMIT 1
+        ),
         base_precos AS (
-            SELECT t.ipca_indice
-            FROM ipca_tri t
-            WHERE (t.ano, t.tri) = (
-                SELECT r.ano, r.tri FROM renda r
-                WHERE r.renda_real IS NOT NULL
-                ORDER BY r.periodo DESC LIMIT 1
-            )
+            SELECT t.ipca_indice FROM ipca_tri t
+            WHERE (t.ano, t.tri) = (SELECT ano, tri FROM trimestre_base)
+        ),
+        base_precos_local AS (
+            SELECT t.ipca_indice FROM ipca_local_tri t
+            WHERE (t.ano, t.tri) = (SELECT ano, tri FROM trimestre_base)
         ),
         indicadores AS (
             SELECT periodo, nivel, localidade_id, sexo,
@@ -396,6 +463,7 @@ class Loader:
         INSERT INTO {tabela} (
             periodo, ano, tri, nivel, localidade_id, localidade, regiao, sexo,
             renda_real, renda_corrente, ipca_indice, ipca_12m,
+            renda_real_local, ipca_indice_local, ipca_12m_local,
             taxa_desocupacao, taxa_informalidade
         )
         SELECT r.periodo, r.ano, r.tri, r.nivel, r.localidade_id, r.localidade,
@@ -403,9 +471,21 @@ class Loader:
                r.renda_real,
                r.renda_real * t.ipca_indice / (SELECT ipca_indice FROM base_precos),
                t.ipca_indice, t.ipca_12m,
+               -- renda nominal (acima) trazida para os preços do
+               -- trimestre-base pelo índice da RM do Recife
+               CASE WHEN r.localidade_id = :uf_local AND r.nivel = :nivel_local
+                    THEN r.renda_real
+                         * t.ipca_indice / (SELECT ipca_indice FROM base_precos)
+                         * (SELECT ipca_indice FROM base_precos_local) / l.ipca_indice
+               END,
+               CASE WHEN r.localidade_id = :uf_local AND r.nivel = :nivel_local
+                    THEN l.ipca_indice END,
+               CASE WHEN r.localidade_id = :uf_local AND r.nivel = :nivel_local
+                    THEN l.ipca_12m END,
                i.taxa_desocupacao, i.taxa_informalidade
         FROM renda r
         LEFT JOIN ipca_tri t ON t.ano = r.ano AND t.tri = r.tri
+        LEFT JOIN ipca_local_tri l ON l.ano = r.ano AND l.tri = r.tri
         LEFT JOIN indicadores i
                ON i.periodo = r.periodo AND i.nivel = r.nivel
               AND i.localidade_id = r.localidade_id AND i.sexo = r.sexo
@@ -444,8 +524,8 @@ class Loader:
 
     def load_ouro(self) -> dict[str, int]:
         """
-        Reconstrói a camada ouro no NeonDB a partir das tabelas da prata e
-        devolve quantas linhas cada tabela ficou com.
+        Reconstrói a camada ouro no NeonDB a partir das quatro tabelas da
+        prata e devolve quantas linhas cada tabela ficou com.
 
         Roda tudo em uma transação só: as tabelas são criadas se não
         existirem, esvaziadas e recalculadas pelas consultas
@@ -458,6 +538,11 @@ class Loader:
             "var_renda": RENDIMENTO_VARIAVEL_PRINCIPAL,
             "var_indice": IPCA_VARIAVEL_INDICE,
             "var_12m": IPCA_VARIAVEL_12_MESES,
+            "var_local_mensal": IPCA_LOCAL_VARIAVEL_MENSAL,
+            "var_local_12m": IPCA_LOCAL_VARIAVEL_12_MESES,
+            "uf_local": IPCA_LOCAL_UF,
+            # o nome do nível vem da própria API e é o que está gravado na prata
+            "nivel_local": "Unidade da Federação",
             "var_desocupacao": 4099,
             "var_informalidade": 12466,
         }
@@ -467,6 +552,11 @@ class Loader:
             with engine.begin() as conn:
                 conn.execute(text(self._ddl(poder, self.OURO_PODER_COMPRA, self.OURO_PODER_COMPRA_CHAVE)))
                 conn.execute(text(self._ddl(gap, self.OURO_GAP_GENERO, self.OURO_GAP_GENERO_CHAVE)))
+                for alteracao in (
+                    self._alteracoes(poder, self.OURO_PODER_COMPRA)
+                    + self._alteracoes(gap, self.OURO_GAP_GENERO)
+                ):
+                    conn.execute(text(alteracao))
 
                 conn.execute(text(f"TRUNCATE {poder}"))
                 conn.execute(text(self.SQL_PODER_COMPRA.format(tabela=poder)), parametros)

@@ -2,7 +2,15 @@ import requests
 from pymongo import DESCENDING, MongoClient
 from pymongo.server_api import ServerApi
 
-from src.config import MONGODB_URI, Fonte, get_fonte, require
+from src.config import (
+    IPCA_LOCAL_CLASSIFICACAO,
+    IPCA_LOCAL_LOCALIDADE,
+    IPCA_LOCAL_SEGMENTOS,
+    MONGODB_URI,
+    Fonte,
+    get_fonte,
+    require,
+)
 
 
 class Extract:
@@ -103,10 +111,22 @@ class Extract:
         2265: "IPCA - Variação acumulada em 12 meses",
     }
 
+    # Agregados 1419 e 7060: IPCA por região metropolitana (fonte 4). Os
+    # dois têm os mesmos códigos de variável; o que muda é o período
+    # coberto. Nenhum dos dois publica o número-índice.
+    VARIAVEIS_IPCA_LOCAL = {
+        63: "IPCA - Variação mensal",
+        69: "IPCA - Variação acumulada no ano",
+        2265: "IPCA - Variação acumulada em 12 meses",
+        66: "IPCA - Peso mensal",
+    }
+
     NIVEIS_TERRITORIAIS = {
         "N1": "Brasil",
         "N2": "Grande Região",
         "N3": "Unidade da Federação",
+        "N6": "Município",
+        "N7": "Região Metropolitana",
     }
 
     def __init__(self):
@@ -114,6 +134,7 @@ class Extract:
         self.agregado_pnadc = 4093
         self.agregado_rendimento = 5436
         self.agregado_ipca = 1737
+        self.segmentos_ipca_local = IPCA_LOCAL_SEGMENTOS
         self.periodo_inicio_padrao = "201201"
         self.periodo_fim_padrao = "202602"
         # Fim da série mensal do IPCA: vai além do último trimestre fechado
@@ -325,17 +346,67 @@ class Extract:
             classificacao=None,
         )
 
+    def ipca_recife(
+        self,
+        variaveis: list[int],
+        segmentos: tuple[tuple[int, str, str], ...] | None = None,
+        localidade: str = IPCA_LOCAL_LOCALIDADE,
+        classificacao: str = IPCA_LOCAL_CLASSIFICACAO,
+    ) -> list[dict]:
+        """
+        Busca a série mensal do IPCA de uma região metropolitana, emendando
+        os agregados que a cobrem.
+
+        Diferente das outras fontes, esta não cabe em um agregado só: o IBGE
+        reorganizou as regiões metropolitanas em 2020 e partiu a série em
+        duas tabelas (1419 até 2019-12, 7060 de 2020-01 em diante). Os
+        períodos pedidos não se sobrepõem, então as respostas podem ser
+        concatenadas: cada trecho vira um item da lista, do mesmo jeito que
+        cada variável vira um item quando se pede mais de uma.
+
+        A consulta também exige o parâmetro `classificacao`: esses agregados
+        abrem o IPCA em 464 subitens de produto, e sem escolher a categoria
+        do índice geral a API devolve resposta vazia.
+
+        Atributos:
+            variaveis: códigos das variáveis (ver `Extract.VARIAVEIS_IPCA_LOCAL`)
+            segmentos: trechos (agregado, início, fim) a emendar
+            localidade: filtro de localidade da API (ex.: "N7[2601]", Recife)
+            classificacao: categoria da árvore de produtos do IPCA
+        """
+        dados = []
+        for agregado_id, inicio, fim in segmentos or self.segmentos_ipca_local:
+            self._validar_variaveis(variaveis, self.VARIAVEIS_IPCA_LOCAL, agregado_id)
+            dados.extend(
+                self.agregado(
+                    agregado_id=agregado_id,
+                    variaveis=variaveis,
+                    localidades=localidade,
+                    periodo_inicio=inicio,
+                    periodo_fim=fim,
+                    classificacao=classificacao,
+                )
+            )
+        return dados
+
     def por_fonte(self, fonte: str | Fonte) -> list[dict]:
         """
         Extrai a fonte descrita no registro `FONTES` de `src/config.py`,
         chamando o método certo para o agregado dela. É o que permite ao
-        `main.py` e à DAG tratarem as três fontes no mesmo laço.
+        `main.py` e à DAG tratarem as quatro fontes no mesmo laço.
 
         Atributos:
             fonte: nome da fonte (ex.: "ipca") ou o próprio objeto `Fonte`
         """
         fonte = fonte if isinstance(fonte, Fonte) else get_fonte(fonte)
 
+        if fonte.segmentos:
+            return self.ipca_recife(
+                variaveis=fonte.variaveis,
+                segmentos=fonte.segmentos,
+                localidade=fonte.localidades,
+                classificacao=fonte.classificacao or IPCA_LOCAL_CLASSIFICACAO,
+            )
         if fonte.frequencia == "mensal":
             return self.ipca(
                 variaveis=fonte.variaveis, periodo_inicio=fonte.periodo_inicio

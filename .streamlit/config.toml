@@ -1,0 +1,8 @@
+# Tema do dashboard. O laranja é o mesmo da apresentação, para a tela e o
+# slide não brigarem na hora de apresentar.
+[theme]
+base = "light"
+primaryColor = "#ff6002"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F5F6F8"
+textColor = "#16233A"

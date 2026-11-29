@@ -1,0 +1,138 @@
+[
+  {
+    "id": "63",
+    "variavel": "IPCA - Variação mensal",
+    "unidade": "%",
+    "resultados": [
+      {
+        "classificacoes": [
+          {
+            "id": "315",
+            "nome": "Geral, grupo, subgrupo, item e subitem",
+            "categoria": {
+              "7169": "Índice geral"
+            }
+          }
+        ],
+        "series": [
+          {
+            "localidade": {
+              "id": "2601",
+              "nivel": {
+                "id": "N7",
+                "nome": "Região Metropolitana até 2020"
+              },
+              "nome": "Recife (PE)"
+            },
+            "serie": {
+              "201911": "0.14",
+              "201912": "0.96"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "2265",
+    "variavel": "IPCA - Variação acumulada em 12 meses",
+    "unidade": "",
+    "resultados": [
+      {
+        "classificacoes": [
+          {
+            "id": "315",
+            "nome": "Geral, grupo, subgrupo, item e subitem",
+            "categoria": {
+              "7169": "Índice geral"
+            }
+          }
+        ],
+        "series": [
+          {
+            "localidade": {
+              "id": "2601",
+              "nivel": {
+                "id": "N7",
+                "nome": "Região Metropolitana até 2020"
+              },
+              "nome": "Recife (PE)"
+            },
+            "serie": {
+              "201911": "2.91",
+              "201912": "3.71"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "63",
+    "variavel": "IPCA - Variação mensal",
+    "unidade": "%",
+    "resultados": [
+      {
+        "classificacoes": [
+          {
+            "id": "315",
+            "nome": "Geral, grupo, subgrupo, item e subitem",
+            "categoria": {
+              "7169": "Índice geral"
+            }
+          }
+        ],
+        "series": [
+          {
+            "localidade": {
+              "id": "2601",
+              "nivel": {
+                "id": "N7",
+                "nome": "Região Metropolitana até 2020"
+              },
+              "nome": "Recife (PE)"
+            },
+            "serie": {
+              "202001": "0.30",
+              "202002": "0.38"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "2265",
+    "variavel": "IPCA - Variação acumulada em 12 meses",
+    "unidade": "",
+    "resultados": [
+      {
+        "classificacoes": [
+          {
+            "id": "315",
+            "nome": "Geral, grupo, subgrupo, item e subitem",
+            "categoria": {
+              "7169": "Índice geral"
+            }
+          }
+        ],
+        "series": [
+          {
+            "localidade": {
+              "id": "2601",
+              "nivel": {
+                "id": "N7",
+                "nome": "Região Metropolitana até 2020"
+              },
+              "nome": "Recife (PE)"
+            },
+            "serie": {
+              "202001": "...",
+              "202002": "..."
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

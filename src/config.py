@@ -8,6 +8,9 @@ em vez de chamar `os.getenv` por conta própria.
 Aqui também fica o registro das fontes do pipeline (`FONTES`): cada fonte
 descreve um agregado do IBGE, as variáveis que o pipeline extrai dele, a
 coleção da camada bronze, a tabela da camada prata e a frequência da série.
+Uma fonte pode ainda ser emendada de dois agregados (`segmentos`), que é o
+caso do IPCA da Região Metropolitana do Recife: o IBGE partiu a série em
+2020 e publica cada metade em uma tabela diferente.
 `main.py`, a DAG do Airflow, o Extract e o Transformer leem esse registro,
 então acrescentar uma fonte nova é mexer em um lugar só.
 """
@@ -54,8 +57,13 @@ class Fonte:
         frequencia: "trimestral" (período AAAATT) ou "mensal" (período AAAAMM)
         niveis: níveis territoriais pedidos à API (ex.: ["N1", "N2", "N3"])
         classificacao: filtro de classificação da API, ou None se o agregado
-            não tiver classificação (caso do IPCA)
+            não tiver classificação (caso do IPCA do agregado 1737)
         periodo_inicio: início da série, no formato AAAAMM
+        localidade: filtro de localidades já pronto (ex.: "N7[2601]"), para
+            quando a fonte quer uma localidade específica em vez de todas as
+            de um nível. Tem precedência sobre `niveis`.
+        segmentos: trechos (agregado, início, fim) que, emendados, formam uma
+            série só. Vazio na maioria das fontes, que cabem em um agregado.
     """
 
     nome: str
@@ -68,10 +76,14 @@ class Fonte:
     niveis: list[str] = field(default_factory=lambda: ["N1", "N2", "N3"])
     classificacao: str | None = "2[all]"
     periodo_inicio: str = "201201"
+    localidade: str | None = None
+    segmentos: tuple[tuple[int, str, str], ...] = ()
 
     @property
     def localidades(self) -> str:
         """Filtro de localidades no formato que a API do IBGE espera."""
+        if self.localidade is not None:
+            return self.localidade
         return "|".join(f"{nivel}[all]" for nivel in self.niveis)
 
 
@@ -107,6 +119,34 @@ IPCA_VARIAVEIS = [
 IPCA_VARIAVEL_INDICE = 2266
 IPCA_VARIAVEL_12_MESES = 2265
 
+# Fonte 4: IPCA da Região Metropolitana do Recife. Resolve a limitação da
+# fonte 3 — o agregado 1737 só existe para o Brasil, então até aqui a renda
+# de Pernambuco era deflacionada pela inflação do país inteiro.
+#
+# A série regional vem partida em dois agregados, porque o IBGE trocou a
+# estrutura de regiões metropolitanas em 2020, e nenhum dos dois publica o
+# número-índice: só a variação. O índice é reconstruído na camada ouro,
+# encadeando as variações mês a mês.
+IPCA_LOCAL_VARIAVEIS = [
+    63,    # Variação mensal (%)
+    2265,  # Variação acumulada em 12 meses (%)
+]
+IPCA_LOCAL_VARIAVEL_MENSAL = 63
+IPCA_LOCAL_VARIAVEL_12_MESES = 2265
+# A classificação 315 é a árvore de produtos do IPCA (464 subitens);
+# a categoria 7169 é o índice geral, o único nível que o projeto usa.
+IPCA_LOCAL_CLASSIFICACAO = "315[7169]"
+# N7 = Região Metropolitana; 2601 = Recife (PE)
+IPCA_LOCAL_LOCALIDADE = "N7[2601]"
+# (agregado, início, fim): 1419 cobre 2012-01 a 2019-12 e 7060, de 2020-01
+# em diante. Os períodos não se sobrepõem, então a emenda não duplica mês.
+IPCA_LOCAL_SEGMENTOS = (
+    (1419, "201201", "201912"),
+    (7060, "202001", "202612"),
+)
+# UF cujos preços o índice da RM do Recife representa, na camada ouro
+IPCA_LOCAL_UF = 26  # Pernambuco
+
 FONTES: dict[str, Fonte] = {
     "pnadc": Fonte(
         nome="pnadc",
@@ -138,6 +178,19 @@ FONTES: dict[str, Fonte] = {
         frequencia="mensal",
         niveis=["N1"],
         classificacao=None,
+    ),
+    "ipca_recife": Fonte(
+        nome="ipca_recife",
+        descricao="IPCA da Região Metropolitana do Recife (agregados 1419 e 7060)",
+        agregado=7060,
+        variaveis=IPCA_LOCAL_VARIAVEIS,
+        colecao="IPCA_RECIFE",
+        tabela="ipca_recife",
+        frequencia="mensal",
+        niveis=["N7"],
+        classificacao=IPCA_LOCAL_CLASSIFICACAO,
+        localidade=IPCA_LOCAL_LOCALIDADE,
+        segmentos=IPCA_LOCAL_SEGMENTOS,
     ),
 }
 
